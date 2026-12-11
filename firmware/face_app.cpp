@@ -231,6 +231,10 @@ void FaceApp::handle_line(char* line, uint32_t now_ms) {
     int arg_count = count - 2;
 
     last_now_ms_ = now_ms;
+    if (std::strcmp(command, "MOUSE") == 0) {
+        cmd_mouse(id, args, arg_count);  // live path: the cursor must not wait for the mesh
+        return;
+    }
     if (std::strcmp(command, "PREDICT_POINTER") == 0) {
         cmd_predict_pointer(id, args, arg_count);  // live path too: never waits
         return;
@@ -752,6 +756,31 @@ int FaceApp::raft_fields(char* out, size_t capacity, uint32_t now_ms) {
                          s.model_ready ? 1 : 0, s.own_samples, s.own_rmse, s.mesh_rmse, unsigned(s.members),
                          unsigned(s.online), s.training ? 1 : 0, (unsigned long)s.elections,
                          (unsigned long)s.rounds_committed);
+}
+
+void FaceApp::cmd_mouse(uint16_t id, char** args, int count) {
+    long dx = 0, dy = 0, buttons = 0, wheel = 0;
+    if (count != 4 || !parse_int(args[0], -2000, 2000, dx) || !parse_int(args[1], -2000, 2000, dy) ||
+        !parse_int(args[2], 0, 3, buttons) || !parse_int(args[3], -127, 127, wheel)) {
+        error(id, "BAD_LINE");
+        return;
+    }
+    if (mouse_ == nullptr) {
+        error(id, "NO_MOUSE");
+        return;
+    }
+    // A HID report moves at most 127 per axis: send big moves in steps.
+    bool sent = true;
+    long first = 1;
+    while (dx != 0 || dy != 0 || first) {
+        long step_x = dx > 127 ? 127 : (dx < -127 ? -127 : dx);
+        long step_y = dy > 127 ? 127 : (dy < -127 ? -127 : dy);
+        sent = mouse_(context_, int(step_x), int(step_y), int(buttons), first ? int(wheel) : 0) && sent;
+        dx -= step_x;
+        dy -= step_y;
+        first = 0;
+    }
+    reply(id, "MOUSE %d", sent ? 1 : 0);
 }
 
 void FaceApp::cmd_raft(uint16_t id) {

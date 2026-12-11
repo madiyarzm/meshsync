@@ -270,6 +270,40 @@ static bool test_lock(void* context, bool wait) {
 static void test_unlock(void* context) {
     (void)context;
 }
+// Bluetooth mouse: moves bigger than one HID report (127) are split; the wheel is sent once.
+static int mouse_reports[8][4];
+static int mouse_count = 0;
+static bool fake_mouse(void* context, int dx, int dy, int buttons, int wheel) {
+    (void)context;
+    if (mouse_count < 8) {
+        int* r = mouse_reports[mouse_count++];
+        r[0] = dx;
+        r[1] = dy;
+        r[2] = buttons;
+        r[3] = wheel;
+    }
+    return true;
+}
+
+void test_mouse_reports() {
+    TEST_ASSERT_EQUAL_STRING("1 ERR NO_MOUSE", send(0, "1 MOUSE 10 0 0 0"));
+    apps[0].set_mouse(fake_mouse);
+    mouse_count = 0;
+    TEST_ASSERT_EQUAL_STRING("2 OK MOUSE 1", send(0, "2 MOUSE 300 -10 1 2"));
+    TEST_ASSERT_EQUAL(3, mouse_count);
+    const int expected[3][4] = {{127, -10, 1, 2}, {127, 0, 1, 0}, {46, 0, 1, 0}};
+    for (int i = 0; i < 3; i++) {
+        for (int k = 0; k < 4; k++) {
+            TEST_ASSERT_EQUAL(expected[i][k], mouse_reports[i][k]);
+        }
+    }
+    mouse_count = 0;
+    TEST_ASSERT_EQUAL_STRING("3 OK MOUSE 1", send(0, "3 MOUSE 0 0 0 -3"));  // scroll only: one report
+    TEST_ASSERT_EQUAL(1, mouse_count);
+    TEST_ASSERT_EQUAL_STRING("4 ERR BAD_LINE", send(0, "4 MOUSE 0 0 9 0"));
+    apps[0].set_mouse(nullptr);
+}
+
 void test_predict_never_waits_for_the_mesh() {
     apps[0].set_lock(test_lock, test_unlock);
     send(0, "1 USER 7");
@@ -299,5 +333,6 @@ int main() {
     RUN_TEST(test_new_user_numbers);
     RUN_TEST(test_mesh_monitor);
     RUN_TEST(test_predict_never_waits_for_the_mesh);
+    RUN_TEST(test_mouse_reports);
     return UNITY_END();
 }

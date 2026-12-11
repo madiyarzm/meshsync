@@ -31,6 +31,11 @@
 #include "src/meshstate/rounds.h"
 #include "src/meshstate/sync.h"
 
+#if APP_MODE == APP_FACE && BLE_MOUSE
+#include <BLEDevice.h>
+#include <BLEHIDDevice.h>
+#include <BLEServer.h>
+#endif
 #if APP_MODE == APP_DIGITS
 #include <WebServer.h>
 
@@ -595,6 +600,68 @@ static bool face_serial() {
     return got_input;
 }
 
+#if BLE_MOUSE
+// ======================================================================================
+// Bluetooth mouse (BLE HID): relative reports [buttons][dx][dy][wheel]
+// ======================================================================================
+
+const uint8_t MOUSE_REPORT_MAP[] = {
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x01,  // generic desktop, mouse, collection, report 1
+    0x09, 0x01, 0xA1, 0x00,                          // pointer, physical collection
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02,  // 3 buttons
+    0x95, 0x01, 0x75, 0x05, 0x81, 0x03,              // 5 bits padding
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38,  // x, y, wheel
+    0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06,  // -127..127, relative
+    0xC0, 0xC0,
+};
+BLECharacteristic* mouse_input = nullptr;
+volatile bool mouse_paired = false;
+
+class MouseServerCallbacks : public BLEServerCallbacks {
+    void onConnect(BLEServer* server) override {
+        (void)server;
+        mouse_paired = true;
+    }
+    void onDisconnect(BLEServer* server) override {
+        mouse_paired = false;
+        server->startAdvertising();  // be findable again
+    }
+};
+
+static void ble_mouse_begin() {
+    char name[24];
+    std::snprintf(name, sizeof(name), "meshsync mouse %c", BOARD_LETTER);
+    BLEDevice::init(name);
+    BLEServer* server = BLEDevice::createServer();
+    server->setCallbacks(new MouseServerCallbacks());
+    BLEHIDDevice* hid = new BLEHIDDevice(server);
+    mouse_input = hid->inputReport(1);
+    hid->pnp(0x02, 0xE502, 0xA111, 0x0210);
+    hid->hidInfo(0x00, 0x02);
+    hid->reportMap(const_cast<uint8_t*>(MOUSE_REPORT_MAP), sizeof(MOUSE_REPORT_MAP));
+    hid->startServices();
+    hid->setBatteryLevel(100);
+    BLESecurity::setAuthenticationMode(true, false, false);  // bond, no PIN
+    BLEAdvertising* advertising = server->getAdvertising();
+    advertising->setAppearance(0x03C2);  // HID mouse
+    advertising->addServiceUUID(hid->hidService()->getUUID());
+    advertising->start();
+    Serial.printf("# Bluetooth mouse \"%s\" advertising\n", name);
+}
+
+// Matches FaceApp::MouseFunction.
+static bool ble_mouse_send(void* context, int dx, int dy, int buttons, int wheel) {
+    (void)context;
+    if (!mouse_paired || mouse_input == nullptr) {
+        return false;
+    }
+    uint8_t report[4] = {uint8_t(buttons & 0x07), uint8_t(int8_t(dx)), uint8_t(int8_t(dy)), uint8_t(int8_t(wheel))};
+    mouse_input->setValue(report, sizeof(report));
+    mouse_input->notify();
+    return true;
+}
+#endif
+
 static void face_setup() {
     state_lock = xSemaphoreCreateMutexStatic(&state_lock_memory);
     output_lock = xSemaphoreCreateMutexStatic(&output_lock_memory);
@@ -618,6 +685,10 @@ static void face_setup() {
         round_engine->begin(uint8_t(DEVICE_ID), RAFT_MEMBERS, replica, &sample_store, &round_store, radio_send,
                             nullptr, millis());
         face_app.set_rounds(round_engine);
+#if BLE_MOUSE
+        ble_mouse_begin();
+        face_app.set_mouse(ble_mouse_send);
+#endif
         Serial.printf("# pointer rounds: member=%d, %d raw samples here, RoundEngine %u bytes\n",
                       round_engine->is_member() ? 1 : 0, sample_store.count(), unsigned(sizeof(RoundEngine)));
     }

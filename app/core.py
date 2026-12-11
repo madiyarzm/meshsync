@@ -416,6 +416,13 @@ class Hub:
     def request(self, text, timeout=1.0):
         return self.wait(self.send(text), timeout)
 
+    def post(self, text):
+        """Sends a request whose reply nobody waits for (the reader drops it)."""
+        with self.lock:
+            request_id = self.next_id
+            self.next_id = self.next_id % 65535 + 1
+        self.transport.write(f'{request_id} {text}\n'.encode('ascii'))
+
     def close(self):
         self.transport.close()
 

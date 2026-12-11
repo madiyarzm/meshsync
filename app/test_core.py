@@ -250,6 +250,26 @@ class FittsTest(unittest.TestCase):
         self.assertTrue(all(b['mt_ms'] == movement_ms for b in blocks))
 
 
+class BleMouseTest(unittest.TestCase):
+    def test_relative_reports_track_the_position(self):
+        import handsfree
+        sent = []
+        hub = type('FakeHub', (), {'post': lambda self, text: sent.append(text)})()
+        mouse = handsfree.BleMouse(hub)
+        self.assertEqual(sent[:1], ['MOUSE -2000 -2000 0 0'])  # parked in the corner first
+        sent.clear()
+        mouse.position = (300, 100)
+        mouse.position = (290.4, 100)
+        mouse.press('left')
+        mouse.position = (500, 400)
+        mouse.release('left')
+        mouse.click('right')
+        mouse.scroll(0, -2)
+        self.assertEqual(sent, ['MOUSE 300 100 0 0', 'MOUSE -10 0 0 0', 'MOUSE 0 0 1 0', 'MOUSE 210 300 1 0',
+                                'MOUSE 0 0 0 0', 'MOUSE 0 0 2 0', 'MOUSE 0 0 0 0', 'MOUSE 0 0 0 -2'])
+        self.assertEqual(mouse.position, (500, 400))
+
+
 class UserIdTest(unittest.TestCase):
     def test_round_trip(self):
         self.assertEqual(core.parse_user('a3'), 1003)

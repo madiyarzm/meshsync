@@ -120,6 +120,54 @@ class DryMouse:
         self._say(f'scroll {dy:+d}')
 
 
+class BleMouse:
+    """The cursor through the hub's Bluetooth mouse (firmware BLE_MOUSE): nothing installed on
+    the computer being controlled. Reports are relative, so this keeps its own idea of where the
+    cursor is, starting from the top-left corner (it pushes the cursor there first)."""
+
+    def __init__(self, hub):
+        self.hub = hub
+        self.buttons = 0
+        self._position = (0.0, 0.0)
+        self.home()
+
+    def home(self):
+        for _ in range(4):
+            self.hub.post('MOUSE -2000 -2000 0 0')  # far past the corner: the cursor stops there
+        self._position = (0.0, 0.0)
+
+    @property
+    def position(self):
+        return self._position
+
+    @position.setter
+    def position(self, where):
+        dx = int(round((where[0] - self._position[0]) * core.BLE_GAIN))
+        dy = int(round((where[1] - self._position[1]) * core.BLE_GAIN))
+        dx, dy = max(-2000, min(2000, dx)), max(-2000, min(2000, dy))
+        if dx or dy:
+            self.hub.post(f'MOUSE {dx} {dy} {self.buttons} 0')
+            self._position = (self._position[0] + dx / core.BLE_GAIN, self._position[1] + dy / core.BLE_GAIN)
+
+    def _bit(self, button):
+        return 1 if button == 'left' else 2
+
+    def click(self, button='left'):
+        self.hub.post(f'MOUSE 0 0 {self.buttons | self._bit(button)} 0')
+        self.hub.post(f'MOUSE 0 0 {self.buttons} 0')
+
+    def press(self, button='left'):
+        self.buttons |= self._bit(button)
+        self.hub.post(f'MOUSE 0 0 {self.buttons} 0')
+
+    def release(self, button='left'):
+        self.buttons &= ~self._bit(button)
+        self.hub.post(f'MOUSE 0 0 {self.buttons} 0')
+
+    def scroll(self, dx, dy):
+        self.hub.post(f'MOUSE 0 0 {self.buttons} {max(-127, min(127, int(dy)))}')
+
+
 def accessibility_ok():
     """False if macOS will silently ignore our cursor moves (no Accessibility permission)."""
     if sys.platform != 'darwin':
@@ -683,6 +731,9 @@ def main():
                              "or a video file to replay")
     parser.add_argument('--list-cameras', action='store_true', help='list the cameras and exit')
     parser.add_argument('--dry-run', action='store_true', help="don't move or click the real cursor")
+    parser.add_argument('--output', default='os', choices=['os', 'ble'],
+                        help="os: move this computer's cursor; ble: the hub is a Bluetooth mouse "
+                             '(firmware built with BLE_MOUSE; pair "meshsync mouse X" first)')
     parser.add_argument('--log', action='store_true', help='save per-frame timing to data/latency_<time>.csv')
     parser.add_argument('--no-dashboard', action='store_true', help="don't serve the page on localhost")
     args = parser.parse_args()
@@ -706,6 +757,15 @@ def main():
 
     if args.dry_run:
         mouse = DryMouse()
+    elif args.output == 'ble':
+        try:
+            paired = hub.request('MOUSE 0 0 0 0')[0] == '1'
+        except core.HubError as error:
+            sys.exit(f'The hub has no Bluetooth mouse ({error.code}). Flash it with BLE_MOUSE on: pio run -e esp32ble')
+        if not paired:
+            print('WARNING: no computer is paired with the hub\'s Bluetooth mouse yet. Pair "meshsync mouse '
+                  f'{hub.request("HELLO 1")[0]}" in the other computer\'s Bluetooth settings.')
+        mouse = BleMouse(hub)
     else:
         if not accessibility_ok():
             print('WARNING: no Accessibility permission, so the cursor will not move. Allow this terminal app in\n'

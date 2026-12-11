@@ -26,6 +26,9 @@
 //     (every gaze ADD also stores the raw sample on this hub for the MLP's local training)
 //   <id> ROUND                             -> <id> OK ROUND          ask for training rounds now
 //   <id> RAFT                              -> <id> OK RAFT <same fields as EVENT RAFT>
+//   <id> MOUSE <dx> <dy> <buttons> <wheel> -> <id> OK MOUSE <1 = sent, 0 = no computer paired>
+//     only with BLE_MOUSE on (config.h): the hub is a Bluetooth mouse; buttons bit 0 left, 1 right
+//     dx, dy -2000..2000 (sent in steps of 127), wheel -127..127; otherwise ERR NO_MOUSE
 //   <id> LAMBDA <lambda x1000>             -> <id> OK LAMBDA <lambda x1000>
 //   <id> DELETE_USER <user>                -> <id> OK DELETE_USER <slots removed> <deletion counter>
 //   <id> STATUS                            -> <id> OK STATUS key=value ...
@@ -76,6 +79,9 @@ public:
     void set_lock(Lock lock, Unlock unlock);
     // Optional: the pointer model's Raft/FedAvg engine (null = PREDICT_POINTER answers NO_ROUNDS).
     void set_rounds(meshstate::RoundEngine* rounds) { rounds_ = rounds; }
+    // Optional: send one relative mouse report over Bluetooth; returns false if nothing is paired.
+    using MouseFunction = bool (*)(void* context, int dx, int dy, int buttons, int wheel);
+    void set_mouse(MouseFunction mouse) { mouse_ = mouse; }
     void boot();  // writes "0 BOOT ..."
 
     // --- browser side: one request line (changed in place while parsing) --------------
@@ -133,6 +139,7 @@ private:
     void cmd_timing(uint16_t id, char** args, int count);
     void cmd_predict_pointer(uint16_t id, char** args, int count);
     void cmd_raft(uint16_t id);
+    void cmd_mouse(uint16_t id, char** args, int count);
     int raft_fields(char* out, size_t capacity, uint32_t now_ms);
 
     char letter_ = 'A';
@@ -154,6 +161,7 @@ private:
     meshstate::GestureModel gesture_models_[2];
     meshstate::GazeModel gaze_model_;
     meshstate::RoundEngine* rounds_ = nullptr;
+    MouseFunction mouse_ = nullptr;
     meshstate::Mlp pointer_mlp_ = {};    // copy of the committed model, so predictions never wait
     uint32_t pointer_version_ = 0;       // rounds_->model_version() it was copied at
     bool pointer_ready_ = false;

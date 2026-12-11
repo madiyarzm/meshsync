@@ -48,6 +48,10 @@ HANDS_OFF_MS = 1500        # someone else is using it, leave the cursor alone th
 # 'auto' (the MLP when the hub has one ready, otherwise ridge).
 POINTER_MODEL = 'ridge'
 
+# --output ble: the hub is a Bluetooth mouse, which can only say "move by (dx, dy)". The computer
+# then applies its own pointer acceleration, so the cursor drifts from where the app thinks it is.
+BLE_GAIN = 1.0             # report units per screen point; lower it if the cursor overshoots
+
 # Calibration
 POINTER_DOTS = 9           # 9 (3x3), 5 (corners + center) or 3 (a diagonal)
 DOT_SETTLE_MS = 800        # time to turn the head to a new dot before recording
