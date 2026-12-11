@@ -122,6 +122,8 @@ void FaceApp::begin(char letter, uint8_t app, Replica* replica, const SyncEngine
     }
     opened_count_ = 0;
     lambda_ = 1.0;
+    pointer_version_ = 0;  // the pointer model copy belonged to the previous hub
+    pointer_ready_ = false;
     last_label_ = -1;
     timing_idle_ = {};
     timing_sync_ = {};
@@ -228,6 +230,11 @@ void FaceApp::handle_line(char* line, uint32_t now_ms) {
     char** args = tokens + 2;
     int arg_count = count - 2;
 
+    last_now_ms_ = now_ms;
+    if (std::strcmp(command, "PREDICT_POINTER") == 0) {
+        cmd_predict_pointer(id, args, arg_count);  // live path too: never waits
+        return;
+    }
     if (std::strcmp(command, "PREDICT") == 0) {
         // The live path: never waits for the mesh side (see refresh_model).
         cmd_predict(id, args, arg_count, now_ms);
@@ -277,6 +284,15 @@ void FaceApp::handle_line(char* line, uint32_t now_ms) {
         cmd_status(id);
     } else if (std::strcmp(command, "SLOTS") == 0) {
         cmd_slots(id);
+    } else if (std::strcmp(command, "ROUND") == 0) {
+        if (rounds_ == nullptr) {
+            error(id, "NO_ROUNDS");
+        } else {
+            rounds_->request_rounds();
+            reply(id, "ROUND");
+        }
+    } else if (std::strcmp(command, "RAFT") == 0) {
+        cmd_raft(id);
     } else {
         error(id, "UNKNOWN_COMMAND");
     }
@@ -419,6 +435,11 @@ void FaceApp::cmd_add(uint16_t id, char** args, int count) {
             return;
         }
         result = replica_->add_gaze(key, features, int32_t(target_x), int32_t(target_y));
+        if (result == Result::Ok && rounds_ != nullptr) {
+            // The MLP trains on raw samples, kept only here. If that store is full the ridge
+            // model still learned the sample, so the reply stays OK.
+            rounds_->add_sample(replica_->active_user(), features, int32_t(target_x), int32_t(target_y));
+        }
     } else {
         long label = 0;
         if (count != 2 + FACE_FEATURES || !parse_int(args[1], 0, GESTURE_CLASSES - 1, label)) {
@@ -658,6 +679,8 @@ void FaceApp::on_radio_packet(const uint8_t* data, size_t length, int rssi, uint
     peer.bytes += uint32_t(length);
     if (data[1] < 6) {
         peer.by_type[data[1]]++;
+    } else if (is_round_packet(data, length)) {
+        peer.rounds++;
     }
     if (rssi != 0) {
         peer.rssi_sum += rssi;
@@ -697,11 +720,11 @@ void FaceApp::tick(uint32_t now_ms) {
         uint32_t digest = sync_ != nullptr ? sync_->peer(id).digest : 0;
         unsigned entries = sync_ != nullptr ? sync_->peer(id).entries : 0;
         unsigned heard = sync_ != nullptr ? sync_->peer(id).heard : 0;
-        event("0 EVENT PEER %c %u %d %lu %d %lu %lu %lu %lu %lu %lu %08lx %u %02x", 'A' + id, unsigned(peer.app),
+        event("0 EVENT PEER %c %u %d %lu %d %lu %lu %lu %lu %lu %lu %08lx %u %02x %lu", 'A' + id, unsigned(peer.app),
               online ? 1 : 0, (unsigned long)(now_ms - peer.last_ms), rssi, (unsigned long)peer.packets,
               (unsigned long)peer.bytes, (unsigned long)peer.by_type[1],
               (unsigned long)(peer.by_type[2] + peer.by_type[3]), (unsigned long)peer.by_type[4],
-              (unsigned long)peer.by_type[5], (unsigned long)digest, entries, heard);
+              (unsigned long)peer.by_type[5], (unsigned long)digest, entries, heard, (unsigned long)peer.rounds);
         peer.packets = 0;
         peer.bytes = 0;
         peer.rssi_sum = 0;
@@ -709,5 +732,72 @@ void FaceApp::tick(uint32_t now_ms) {
         for (int t = 0; t < 6; t++) {
             peer.by_type[t] = 0;
         }
+        peer.rounds = 0;
     }
+    if (rounds_ != nullptr && rounds_->is_member()) {
+        char fields[200];
+        raft_fields(fields, sizeof(fields), now_ms);
+        event("0 EVENT RAFT %s", fields);
+    }
+}
+
+int FaceApp::raft_fields(char* out, size_t capacity, uint32_t now_ms) {
+    RoundStatus s = rounds_->status(now_ms);
+    const char roles[3] = {'F', 'C', 'L'};
+    char leader = s.leader >= 0 ? char('A' + s.leader) : '-';
+    return std::snprintf(out, capacity, "%c %lu %c %lu %lu %lu %d %lu %lu %d %d %d %d %02x %02x %d %lu %lu",
+                         roles[int(s.role)], (unsigned long)s.term, leader, (unsigned long)s.commit_index,
+                         (unsigned long)s.last_index, (unsigned long)s.state.round, s.state.open ? 1 : 0,
+                         (unsigned long)s.state.model_round, (unsigned long)s.state.model_samples,
+                         s.model_ready ? 1 : 0, s.own_samples, s.own_rmse, s.mesh_rmse, unsigned(s.members),
+                         unsigned(s.online), s.training ? 1 : 0, (unsigned long)s.elections,
+                         (unsigned long)s.rounds_committed);
+}
+
+void FaceApp::cmd_raft(uint16_t id) {
+    if (rounds_ == nullptr) {
+        error(id, "NO_ROUNDS");
+        return;
+    }
+    char fields[200];
+    raft_fields(fields, sizeof(fields), last_now_ms_);
+    reply(id, "RAFT %s", fields);
+}
+
+// The MLP lives on the mesh side (rounds are applied there). Copy it when a new one was applied;
+// if the mesh side is busy right now, keep predicting with the copy we have.
+void FaceApp::cmd_predict_pointer(uint16_t id, char** args, int count) {
+    int32_t features[FACE_FEATURES];
+    if (count != FACE_FEATURES) {
+        error(id, "BAD_LINE");
+        return;
+    }
+    if (!parse_features(args, features)) {
+        error(id, "BAD_FEATURES");
+        return;
+    }
+    if (rounds_ == nullptr) {
+        error(id, "NO_ROUNDS");
+        return;
+    }
+    bool have_copy = pointer_version_ != 0;
+    if (lock_state(!have_copy)) {
+        pointer_ready_ = rounds_->model_ready();  // also turns false right after a known deletion
+        if (rounds_->model_version() != pointer_version_) {
+            pointer_mlp_ = rounds_->model().mlp;
+            pointer_round_ = rounds_->model().round;
+            pointer_samples_ = rounds_->model().samples;
+            pointer_version_ = rounds_->model_version();
+        }
+        unlock_state();
+    }
+    if (!pointer_ready_) {
+        error(id, "NOT_READY");
+        return;
+    }
+    float x = 0;
+    float y = 0;
+    pointer_mlp_.predict(features, x, y);
+    reply(id, "PREDICT_POINTER %ld %ld %lu %lu", std::lround(x * 1000.0f), std::lround(y * 1000.0f),
+          (unsigned long)pointer_round_, (unsigned long)pointer_samples_);
 }

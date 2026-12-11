@@ -6,7 +6,7 @@ set -e
 cd "$(dirname "$0")"
 LIB=../../firmware/src/meshstate
 em++ -O2 -std=c++17 -ffp-contract=off -I "$LIB" -I ../../firmware \
-  "$LIB/meshstate.cpp" "$LIB/replica.cpp" "$LIB/models.cpp" "$LIB/sync.cpp" ../../firmware/face_app.cpp playground.cpp \
+  "$LIB/meshstate.cpp" "$LIB/replica.cpp" "$LIB/models.cpp" "$LIB/sync.cpp" "$LIB/rounds.cpp" ../../firmware/face_app.cpp playground.cpp \
   -o meshstate_wasm.js \
   -sMODULARIZE=1 -sEXPORT_NAME=createMeshstate -sSINGLE_FILE=1 -sENVIRONMENT=web \
   -sINITIAL_MEMORY=134217728 -sSTACK_SIZE=1048576 \

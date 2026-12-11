@@ -1338,11 +1338,12 @@ static void hub_observe(void* context, int from, int to, const uint8_t* data, si
 
 static int run_hub(int num_hubs) {
     const sim::FaultConfig hub_faults = {0.10, 0.02, 0.005, 2, 20};  // same as the page's simulated hub
-    world.reset(1, num_hubs, hub_faults);
+    world.reset(1, num_hubs, hub_faults, true);  // with the pointer model's Raft rounds
     world.set_line();
     world.set_observer(hub_observe, nullptr);
     int events_forwarded = world.event_count();
     hub_app.begin('A', sim::SIM_APP, &world.replica(0), &world.engine(0), hub_write_line, hub_micros, nullptr);
+    hub_app.set_rounds(&world.rounds(0));
     hub_app.boot();
     std::fflush(stdout);
 

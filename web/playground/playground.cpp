@@ -196,13 +196,14 @@ void hub_observe(void* context, int from, int to, const uint8_t* data, size_t le
 extern "C" {
 
 EMSCRIPTEN_KEEPALIVE void hub_reset(int hubs, int seed) {
-    hub_world.reset(uint64_t(seed), hubs, hub_faults);
+    hub_world.reset(uint64_t(seed), hubs, hub_faults, true);  // with the pointer model's Raft rounds
     hub_world.set_line();
     hub_world.set_observer(hub_observe, nullptr);
     events_forwarded = hub_world.event_count();
     attached = 0;
     hub_output_length = 0;
     face_app.begin('A', sim::SIM_APP, &hub_world.replica(0), &hub_world.engine(0), hub_write, hub_micros, nullptr);
+    face_app.set_rounds(&hub_world.rounds(0));
     face_app.boot();
 }
 
@@ -215,6 +216,7 @@ EMSCRIPTEN_KEEPALIVE void hub_attach(int hub) {
     events_forwarded = hub_world.event_count();
     face_app.begin(char('A' + hub), sim::SIM_APP, &hub_world.replica(hub), &hub_world.engine(hub), hub_write,
                    hub_micros, nullptr);
+    face_app.set_rounds(&hub_world.rounds(hub));
     face_app.boot();
 }
 

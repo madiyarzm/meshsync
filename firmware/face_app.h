@@ -20,7 +20,12 @@
 //   <id> CLOSE <session>                   -> <id> OK CLOSE <version>
 //   <id> PREDICT gest_blend|gest_lmk f1..f12 -> <id> OK PREDICT <type> <label> <p0>..<p4> <own> <others>
 //     gestures: 0 neutral, 1 brows raised, 2 smile, 3 wink, 4 mouth open; p = probability x1000
-//   <id> PREDICT gaze f1..f12              -> <id> OK PREDICT gaze <x> <y> <cell> <own> <others>
+//   <id> PREDICT gaze f1..f12              -> <id> OK PREDICT gaze <x> <y> <cell> <own> <others>   (ridge, CRDT)
+//   <id> PREDICT_POINTER f1..f12           -> <id> OK PREDICT_POINTER <x> <y> <round> <samples>  (MLP, Raft + FedAvg)
+//     ERR NOT_READY: no model yet, or the model predates a deletion this hub knows about (retraining)
+//     (every gaze ADD also stores the raw sample on this hub for the MLP's local training)
+//   <id> ROUND                             -> <id> OK ROUND          ask for training rounds now
+//   <id> RAFT                              -> <id> OK RAFT <same fields as EVENT RAFT>
 //   <id> LAMBDA <lambda x1000>             -> <id> OK LAMBDA <lambda x1000>
 //   <id> DELETE_USER <user>                -> <id> OK DELETE_USER <slots removed> <deletion counter>
 //   <id> STATUS                            -> <id> OK STATUS key=value ...
@@ -36,6 +41,10 @@
 //   0 EVENT PEER <letter> <app> <online> <age_ms> <rssi> <packets> <bytes> <hb> <inv> <req> <chunk> <digest> <entries> <heard>
 //     every second for each board heard in the last minute; counts cover the last second, rssi 0 = unknown,
 //     <heard> = hex bit mask of the boards that board hears (bit 0 = A), so the page can draw every link
+//     then <round packets> (Raft/FedAvg packets in the last second)
+//   0 EVENT RAFT <role F|C|L> <term> <leader letter|-> <commit> <last> <round> <open 0|1> <model round>
+//     <model samples> <ready 0|1> <own samples> <own error> <mesh error> <members hex> <online hex>
+//     <training 0|1> <elections> <rounds committed>   every second; errors x1000 of the screen, -1 = n/a
 // Lines starting with '#' are logs; the page ignores them.
 
 #include <cstdarg>
@@ -44,6 +53,7 @@
 
 #include "src/meshstate/models.h"
 #include "src/meshstate/replica.h"
+#include "src/meshstate/rounds.h"
 #include "src/meshstate/sync.h"
 
 constexpr int FACE_PROTOCOL = 2;  // 2: five gestures, pointer model rounds
@@ -64,6 +74,8 @@ public:
                WriteLine write, Micros micros, void* context);
     // Optional: only needed when the sync side runs on another core (the ESP32).
     void set_lock(Lock lock, Unlock unlock);
+    // Optional: the pointer model's Raft/FedAvg engine (null = PREDICT_POINTER answers NO_ROUNDS).
+    void set_rounds(meshstate::RoundEngine* rounds) { rounds_ = rounds; }
     void boot();  // writes "0 BOOT ..."
 
     // --- browser side: one request line (changed in place while parsing) --------------
@@ -87,7 +99,8 @@ private:
         int last_rssi;
         uint32_t packets;
         uint32_t bytes;
-        uint32_t by_type[6];  // index = PacketType
+        uint32_t by_type[6];  // index = PacketType (sync)
+        uint32_t rounds;      // Raft / FedAvg packets
     };
     struct Timing {
         uint32_t count;
@@ -118,6 +131,9 @@ private:
     void cmd_status(uint16_t id);
     void cmd_slots(uint16_t id);
     void cmd_timing(uint16_t id, char** args, int count);
+    void cmd_predict_pointer(uint16_t id, char** args, int count);
+    void cmd_raft(uint16_t id);
+    int raft_fields(char* out, size_t capacity, uint32_t now_ms);
 
     char letter_ = 'A';
     uint8_t app_ = 0;
@@ -137,6 +153,13 @@ private:
     uint32_t fitted_mesh_[3] = {};
     meshstate::GestureModel gesture_models_[2];
     meshstate::GazeModel gaze_model_;
+    meshstate::RoundEngine* rounds_ = nullptr;
+    meshstate::Mlp pointer_mlp_ = {};    // copy of the committed model, so predictions never wait
+    uint32_t pointer_version_ = 0;       // rounds_->model_version() it was copied at
+    bool pointer_ready_ = false;
+    uint32_t pointer_round_ = 0;
+    uint32_t pointer_samples_ = 0;
+    uint32_t last_now_ms_ = 0;
     double lambda_ = 1.0;
 
     meshstate::SlotKey opened_[meshstate::MAX_OPEN_SESSIONS] = {};
