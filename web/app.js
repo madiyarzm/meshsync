@@ -5,8 +5,9 @@
 
 import { createLandmarker, extractFeatures, DRAW_POINTS, BLENDSHAPE_NAMES, LANDMARK_NAMES } from './features.js';
 
-const GESTURES = ['Neutral', 'Brows raised', 'Smile'];
-const INSTRUCTIONS = ['Neutral', 'Brows raised', 'Smile'];  // the prompt shown on the camera image
+const GESTURES = ['Neutral', 'Brows raised', 'Smile', 'Wink', 'Mouth open'];
+const INSTRUCTIONS = ['Neutral', 'Brows raised', 'Smile', 'Wink one eye', 'Mouth open'];  // shown on the camera image
+const G = GESTURES.length;
 const SAMPLES_PER_CLASS = 45;     // 3 s at 15 Hz
 const SEND_INTERVAL_MS = 1000 / 15;
 const CLASS_TIMEOUT_MS = 15000;   // give up on a gesture if no face for this long
@@ -14,6 +15,7 @@ const REPLY_TIMEOUT_MS = 1500;
 const BOOT_WAIT_MS = 3000;        // opening the port resets the board; it says BOOT when ready
 const FRESH_FEATURES_MS = 250;    // older features count as "no face"
 const SIM_HUBS = 3;
+const APP_SOCKET_PORT = 8765;     // app/handsfree.py streams the hub's lines here (read-only)
 
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -78,6 +80,35 @@ class SerialTransport {
     try { await this.reader?.cancel(); } catch (error) { /* gone */ }
     try { this.writer?.releaseLock(); } catch (error) { /* gone */ }
     try { await this.port?.close(); } catch (error) { /* gone */ }
+  }
+}
+
+// The desktop app (app/handsfree.py) owns the USB hub; it streams the hub's lines and its own
+// status here. Read-only: this page sends nothing to the hub in this mode.
+class AppTransport {
+  constructor(onLine, onClose) {
+    this.onLine = onLine;
+    this.onClose = onClose;
+    this.kind = 'app';
+  }
+
+  async open() {
+    const url = `ws://${location.hostname || 'localhost'}:${APP_SOCKET_PORT}`;
+    this.socket = new WebSocket(url);
+    await new Promise((resolve, reject) => {
+      this.socket.onopen = resolve;
+      this.socket.onerror = () => reject(new Error(`No desktop app at ${url}. Start app/handsfree.py first.`));
+    });
+    this.socket.onmessage = (message) => {
+      for (const line of String(message.data).split('\n')) if (line) this.onLine(line);
+    };
+    this.socket.onclose = () => this.onClose();
+  }
+
+  write() {}  // read-only
+
+  async close() {
+    try { this.socket?.close(); } catch (error) { /* gone */ }
   }
 }
 
@@ -158,9 +189,8 @@ class Hub {
 
   async connect(kind, port) {
     await this.disconnect();
-    const transport = kind === 'sim'
-      ? new SimTransport((line) => this.handleLine(line), () => this.closed(transport))
-      : new SerialTransport((line) => this.handleLine(line), () => this.closed(transport));
+    const Kind = kind === 'sim' ? SimTransport : kind === 'app' ? AppTransport : SerialTransport;
+    const transport = new Kind((line) => this.handleLine(line), () => this.closed(transport));
     this.transport = transport;
     try {
       await transport.open(port);
@@ -221,6 +251,7 @@ class Hub {
 
   request(text) {
     if (!this.transport) return Promise.resolve({ ok: false, code: 'NOT_CONNECTED', lines: [] });
+    if (this.transport.kind === 'app') return Promise.resolve({ ok: false, code: 'READ_ONLY', lines: [] });
     const id = this.nextId;
     this.nextId = this.nextId >= 65535 ? 1 : this.nextId + 1;
     return new Promise((resolve) => {
@@ -253,7 +284,7 @@ const state = {
   calibrating: false,
   cancel: false,
   skippedCalibration: false,
-  counts: { mine: [0, 0, 0], others: [0, 0, 0] },  // samples per face on this hub (COUNTS)
+  counts: { mine: Array(G).fill(0), others: Array(G).fill(0) },  // samples per face on this hub (COUNTS)
   recording: { label: -1, count: 0 },              // the face being recorded right now
   activity: [],                                    // recent mesh events, newest first
   tracker: null,                                   // { what, since, digest, reported: {letter} }
@@ -272,7 +303,7 @@ const state = {
   lastSerialPort: null,
 };
 
-const GESTURE_COLORS = ['#7d8c98', '#c98a12', '#0f9a80'];
+const GESTURE_COLORS = ['#7d8c98', '#c98a12', '#0f9a80', '#8a4fd6', '#d0507a'];
 
 // The chip in the top bar is short; the line under step 1 can say more.
 function setStatus(chip, kind = '', detail = '') {
@@ -369,6 +400,11 @@ async function connect(kind) {
     return;
   }
   $('sim-panel').hidden = kind !== 'sim';
+  if (kind === 'app') {
+    setStatus('Desktop app', 'ok', 'Watching the hub through the desktop app (read-only).');
+    render();
+    return;  // the app already talks to the hub; its lines start arriving now
+  }
   setStatus('Starting', 'warn', 'Waiting for the hub to start…');
   // Opening the port restarts the board. If no BOOT line comes, it may not have restarted.
   clearTimeout(state.bootTimer);
@@ -403,6 +439,22 @@ async function handshake() {
 
 function handleEvent(text) {
   const f = text.split(' ');
+  if (f[0] === 'APP') {
+    handleAppLine(f);
+    return;
+  }
+  if (f[0] === 'BOOT' && hub.transport && hub.transport.kind === 'app') {
+    log(`hub ${f[1]} restarted (the desktop app reconnects)`);
+    return;
+  }
+  if (f[0] === 'EVENT' && f[1] === 'RAFT') {
+    state.raft = { role: f[2], term: +f[3], leader: f[4], commit: +f[5], last: +f[6], round: +f[7], open: f[8] === '1',
+      modelRound: +f[9], modelSamples: +f[10], ready: f[11] === '1', ownSamples: +f[12], ownError: +f[13],
+      meshError: +f[14], members: parseInt(f[15], 16), online: parseInt(f[16], 16), training: f[17] === '1',
+      elections: +f[18], rounds: +f[19], at: performance.now() };
+    renderRaft();
+    return;
+  }
   if (f[0] === 'BOOT') {
     log(`hub ${f[1]} started`);
     clearTimeout(state.bootTimer);
@@ -435,6 +487,66 @@ function handleEvent(text) {
     refreshSlotsSoon();
   } else if (f[0] === 'ERR') {
     log(`hub: ${text}`);
+  }
+}
+
+// Lines the desktop app adds: "APP HUB <letter>" and "APP STATUS <status> <gesture> <percent> <x> <y>
+// <pointer model> <frame-to-cursor ms>".
+function handleAppLine(f) {
+  if (f[1] === 'HUB') {
+    state.hubLetter = f[2];
+    renderMesh(false);
+  } else if (f[1] === 'STATUS') {
+    state.app = { status: f[2].replace(/_/g, ' '), gesture: +f[3], percent: +f[4], x: +f[5], y: +f[6], pointer: f[7],
+      latency: +f[8], at: performance.now() };
+    if (state.app.gesture >= 0) {
+      const p = Array(G).fill(0);
+      p[state.app.gesture] = state.app.percent * 10;
+      showPrediction(['PREDICT', 'gest_blend', String(state.app.gesture), ...p.map(String), '0', '0']);
+      $('pred-samples').textContent = 'From the desktop app.';
+    }
+    renderRaft();
+  }
+}
+
+function percentOfScreen(milli) {
+  return milli >= 0 ? `${(milli / 10).toFixed(1)}% of screen` : '–';
+}
+
+function renderRaft() {
+  const r = state.raft;
+  $('raft-panel').hidden = !r && !state.app;
+  if (r) {
+    const memberLetters = [...'ABCDEFGH'].filter((_, i) => (r.members >> i) & 1);
+    const reachable = memberLetters.filter((letter) => (r.online >> ('ABCDEFGH'.indexOf(letter))) & 1);
+    $('raft-leader').textContent = r.leader === '-' ? 'none' : `hub ${r.leader}`;
+    $('raft-term').textContent = r.term;
+    $('raft-round').textContent = r.open ? `${r.round} (training)` : r.round;
+    $('raft-model').textContent = r.modelSamples ? `round ${r.modelRound}, ${r.modelSamples} samples` : 'none yet';
+    $('raft-error').textContent = r.ready ? percentOfScreen(r.ownError) : '–';
+    $('raft-online').textContent = r.role === 'L' ? `${reachable.join(', ')} of ${memberLetters.join(', ')}`
+      : `${r.leader === '-' ? 'leader not heard' : 'leader heard'}`;
+    $('raft-note').textContent = `this hub: ${{ L: 'leader', F: 'follower', C: 'candidate' }[r.role] || r.role}`;
+    let text;
+    if (r.leader === '-') {
+      text = `No leader: this hub can't reach a majority of hubs ${memberLetters.join(', ')}. The pointer keeps its last model; gestures still sync.`;
+    } else if (r.open) {
+      text = `Round ${r.round}: each hub trains on the pointer samples recorded there; hub ${r.leader} averages the results.`;
+    } else if (r.ready) {
+      text = `All hubs use the model from round ${r.modelRound} (${r.modelSamples} samples). Raw samples never left their hubs.`;
+    } else if (r.modelRound > 0) {
+      text = 'Retraining after a deletion: a network can\'t forget one person, so it starts over without them.';
+    } else {
+      text = 'No pointer model yet. Calibrate the pointer in the desktop app.';
+    }
+    if (r.role === 'L' && r.meshError >= 0) text += ` Error over all hubs: ${percentOfScreen(r.meshError)}.`;
+    $('raft-headline').textContent = text;
+  }
+  const a = state.app;
+  $('app-status').hidden = !a;
+  if (a) {
+    const gesture = a.gesture >= 0 ? `${GESTURES[a.gesture]} ${a.percent}%` : 'no gesture';
+    $('app-line').textContent = `${a.status}; ${gesture}; pointer: ${a.pointer}; camera frame to cursor ${a.latency} ms`;
   }
 }
 
@@ -499,9 +611,8 @@ async function refreshCounts() {
   if (!state.connected) return;
   const r = await hub.request('COUNTS gest_blend');
   if (!r.ok) return;
-  // COUNTS <type> <own0> <own1> <own2> <others0> <others1> <others2>
-  // fields: COUNTS <type> <own0> <own1> <own2> <others0> <others1> <others2>
-  state.counts = { mine: r.fields.slice(2, 5).map(Number), others: r.fields.slice(5, 8).map(Number) };
+  // fields: COUNTS <type> <own per gesture> <others per gesture>
+  state.counts = { mine: r.fields.slice(2, 2 + G).map(Number), others: r.fields.slice(2 + G, 2 + 2 * G).map(Number) };
   render();
 }
 
@@ -612,6 +723,10 @@ async function calibrate(classes) {
 let predicting = false;
 async function predictLoop() {
   while (true) {
+    if (hub.transport && hub.transport.kind === 'app') {  // the desktop app reports the gesture
+      await sleep(200);
+      continue;
+    }
     const started = performance.now();
     const features = freshFeatures();
     if (state.connected && !state.calibrating && features && !predicting) {
@@ -636,13 +751,13 @@ async function predictLoop() {
 }
 
 function showPrediction(fields) {
-  // PREDICT <type> <label> <p0> <p1> <p2> <own> <others>
+  // PREDICT <type> <label> <p per gesture> <own> <others>
   const label = +fields[2];
-  const p = [+fields[3], +fields[4], +fields[5]];
+  const p = fields.slice(3, 3 + G).map(Number);
   $('pred-label').textContent = GESTURES[label];
   $('pred-label').className = 'word g' + label;
   $('pred-conf').textContent = `${Math.round(p[label] / 10)}% confidence`;
-  for (let c = 0; c < 3; c++) {
+  for (let c = 0; c < G; c++) {
     $('bar-' + c).style.width = `${p[c] / 10}%`;
     $('barv-' + c).textContent = `${Math.round(p[c] / 10)}%`;
     $('name-' + c).className = c === label ? 'top' : '';
@@ -650,8 +765,8 @@ function showPrediction(fields) {
   // Same rule as the board's LED: flash when a confident non-neutral gesture starts.
   if (label !== state.lastLabel && label !== 0 && p[label] >= 800) state.ledUntil = performance.now() + 150;
   state.lastLabel = label;
-  const own = +fields[6];
-  const others = +fields[7];
+  const own = +fields[3 + G];
+  const others = +fields[4 + G];
   $('pred-samples').textContent = `Model: ${own} personal samples, ${others} shared.`;
 }
 
@@ -670,7 +785,7 @@ function showNoPrediction(code) {
   $('pred-conf').textContent = '';
   $('pred-samples').textContent = messages[code] || `Hub error: ${code}.`;
   state.lastLabel = -1;
-  for (let c = 0; c < 3; c++) {
+  for (let c = 0; c < G; c++) {
     $('bar-' + c).style.width = '0%';
     $('barv-' + c).textContent = '';
     $('name-' + c).className = '';
@@ -735,10 +850,10 @@ function describeReply(line) {
     return token(f[2], why[f[2]] || 'error', 'err');
   }
   if (f[2] === 'PREDICT') {
-    // OK PREDICT <type> <label> <p0> <p1> <p2> <own> <others>
+    // OK PREDICT <type> <label> <p per gesture> <own> <others>
     const label = +f[4];
     return token(GESTURES[label], 'prediction', 'answer') + token(`${Math.round(+f[5 + label] / 10)}%`, 'confidence', 'answer')
-      + token(`${f[8]} + ${f[9]}`, 'personal + shared samples', 'answer');
+      + token(`${f[5 + G]} + ${f[6 + G]}`, 'personal + shared samples', 'answer');
   }
   if (f[2] === 'ADD') return token(`v${f[3]}`, 'stored; slot version', 'answer');
   return token(f.slice(1).join(' '), 'reply', 'answer');
@@ -932,6 +1047,9 @@ function renderMesh(spawnPulses) {
     if (badge) {
       const color = badge.startsWith('removed') ? '#1d8a52' : badge.endsWith('samples') ? '#2f5bea' : '#8a5d00';
       nodeLayer.append(svg('text', { x, y: y + 62, 'text-anchor': 'middle', fill: color, style: 'font-size:12px;font-weight:600' }, badge));
+    }
+    if (state.raft && state.raft.leader === letter) {
+      nodeLayer.append(svg('text', { x: x - 22, y: y - 22, 'text-anchor': 'middle', fill: '#8a4fd6', style: 'font-size:11px;font-weight:700' }, 'leader'));
     }
     if (kind === 'self') {
       // The board's blue LED: on while syncing, and a short flash after a detected gesture.
@@ -1338,11 +1456,11 @@ function render() {
     : state.deletion && state.deletion.user === state.user ? 'Data deleted' : 'Shared calibration';
 
   const ready = state.connected && state.user > 0 && !state.calibrating;
-  for (const id of ['calib-all', 'calib-0', 'calib-1', 'calib-2', 'calib-skip']) $(id).disabled = !ready;
+  for (const id of ['calib-all', 'calib-skip', ...GESTURES.map((_, c) => 'calib-' + c)]) $(id).disabled = !ready;
   $('calib-all').hidden = state.calibrating;
   $('calib-stop').hidden = !state.calibrating;
   for (const id of ['person-new', 'person-use']) $(id).disabled = !state.connected || state.calibrating;
-  $('calib-all').textContent = calibrated ? 'Recalibrate all gestures (15 s)' : 'Calibrate all gestures (15 s)';
+  $('calib-all').textContent = calibrated ? `Recalibrate all gestures (${G * 6} s)` : `Calibrate all gestures (${G * 6} s)`;
   // Skipping only makes sense if someone else's calibration is on this hub.
   const othersHere = state.counts.others.reduce((a, b) => a + b, 0);
   const canSkip = !calibrated && othersHere > 0 && !state.calibrating;
@@ -1358,6 +1476,9 @@ function render() {
 
 $('connect-serial').onclick = () => connect('serial');
 $('connect-sim').onclick = () => connect('sim');
+$('connect-app').onclick = () => connect('app');
+// http://localhost:8000/?app (the address the desktop app prints) connects to it right away.
+if (new URLSearchParams(location.search).has('app')) setTimeout(() => connect('app'), 0);
 // Leaving the simulation: the simulated hubs stop, and Chrome asks which USB port to use.
 $('sim-exit').onclick = () => connect('serial');
 $('reconnect').onclick = async () => {
@@ -1393,8 +1514,8 @@ $('lambda').oninput = () => {
   state.lambdaTimer = setTimeout(() => hub.request(`LAMBDA ${Math.round(state.lambda * 1000)}`), 150);
 };
 $('feature-type').onchange = () => { state.featureType = $('feature-type').value; };
-$('calib-all').onclick = () => calibrate([0, 1, 2]);
-for (let c = 0; c < 3; c++) $('calib-' + c).onclick = () => calibrate([c]);
+$('calib-all').onclick = () => calibrate(GESTURES.map((_, c) => c));
+for (let c = 0; c < G; c++) $('calib-' + c).onclick = () => calibrate([c]);
 $('calib-stop').onclick = () => { state.cancel = true; };
 $('calib-skip').onclick = () => { state.skippedCalibration = true; state.setupOpen = false; render(); };
 $('delete-start').onclick = () => {

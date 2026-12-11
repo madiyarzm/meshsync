@@ -1,56 +1,23 @@
 """Hands-free mouse: the parts that don't need a camera or a screen, so they can be tested.
 
-- settings (one place, each with the trade-off it controls)
 - face features: 12 gesture numbers (same as web/features.js) and 12 pointer numbers
 - the One Euro filter that steadies the cursor
-- the rules that turn gestures into clicks and pause, safely (GestureActions)
+- the rules that turn held faces into clicks, drags, scrolling and pause (GestureActions)
 - the hub link: the USB text protocol from firmware/face_app.h, over serial or the simulator
 - Tracker: one camera frame in, cursor moves and clicks out
+Settings (what each face does, hold times, filter) are in settings.py.
 
-The hub runs both models. The pointer model is the hub's ridge regression (slot type "gaze"):
-12 pointer numbers in, a screen position out, merged exactly across the mesh like the gestures.
+The hub runs every model. Pointer: the ridge model (slot type "gaze", exact sums merged by the
+CRDT) or the MLP (trained in Raft-coordinated FedAvg rounds). Gestures: the CRDT-merged classifier.
 """
 
 import math
 import queue
 import subprocess
 import threading
+import time
 
-# ======================================================================================
-# Settings
-# ======================================================================================
-
-GESTURES = ['Neutral', 'Brows raised', 'Smile']
-NEUTRAL, BROWS, SMILE = 0, 1, 2
-
-# What each gesture does. Holding is what makes a gesture deliberate: a normal smile while
-# talking is short, a click needs the smile held. Longer holds = fewer accidental clicks but
-# slower clicking.
-ACTIONS = {
-    SMILE: {'action': 'click', 'hold_ms': 350},
-    BROWS: {'action': 'pause', 'hold_ms': 1200},  # toggles pause/resume, also while paused
-}
-MIN_PROBABILITY = 700      # of 1000: below this the gesture counts as "not sure" (no action)
-FLICKER_MS = 120           # a gesture survives a different label this short (one or two bad frames)
-CLICK_COOLDOWN_MS = 600    # no second click this soon after one (higher = no double-fires, slower double-click)
-FREEZE_BACK_MS = 120       # when a gesture starts, the cursor goes back to where it was this long
-                           # before (smiling moves the head a little) and stays there until it ends
-DWELL_CLICK_MS = 0         # > 0: holding the cursor still this long also clicks (0 = off)
-DWELL_RADIUS_PX = 18       # "still" for dwell clicks
-HANDS_OFF_PX = 40          # if the real mouse/trackpad moved the cursor this far from where we put
-HANDS_OFF_MS = 1500        # it, someone else is using it: leave the cursor alone this long
-
-# One Euro filter on the cursor (in pixels). min_cutoff: lower = steadier when you hold still,
-# but laggier. beta: higher = less lag when you move fast, but more jitter at speed.
-FILTER_MIN_CUTOFF = 0.6
-FILTER_BETA = 0.004
-
-# Calibration
-POINTER_DOTS = 9           # 9 (3x3) or 5 (corners + center) or 3 (a diagonal)
-DOT_SETTLE_MS = 800        # time to move the head to a new dot before recording
-DOT_RECORD_MS = 900
-GESTURE_SETTLE_MS = 1200
-GESTURE_RECORD_MS = 2000
+from settings import *  # noqa: F401,F403  (one place for everything a person may want to change)
 
 MAX_VALUE = 2000           # the hub rejects |feature| > 2000
 
@@ -198,66 +165,128 @@ class OneEuro:
 
 
 # ======================================================================================
-# Gestures -> actions, with protection against accidental clicks
+# Held faces -> actions, with protection against accidental clicks
 # ======================================================================================
 
 class GestureActions:
     """Turns the hub's gesture predictions (one per frame) into actions.
 
-    A gesture counts only when the hub is sure (MIN_PROBABILITY) and only after it is held
-    (ACTIONS hold_ms); each held gesture fires once and must end before it can fire again.
-    progress() says how far the current hold is, for the ring around the cursor.
+    A face counts only when the hub is sure (MIN_PROBABILITY) and only once it's held long
+    enough; each hold does one thing. Actions: click, drag_start, drag_end, right_click,
+    scroll_start, scroll_end, pause, resume. hold_state() feeds the ring next to the cursor.
     """
 
     def __init__(self):
         self.paused = False
-        self.current = None        # gesture being held (None = no confident gesture)
+        self.dragging = False
+        self.scrolling = False
+        self.current = None         # face being held (None = no confident face)
         self.started_ms = 0
-        self.other_since_ms = None # when a different label started interrupting it
-        self.fired = False
+        self.other_since_ms = None  # when something else started interrupting it
+        self.fired = False          # this hold already did its one thing
         self.last_click_ms = -10**9
 
-    def update(self, label, probability, now_ms):
-        """label: 0-2 or None (no face / no prediction). Returns a list of actions."""
-        confident = label if (label is not None and probability >= MIN_PROBABILITY) else None
+    def update(self, label, probability, now_ms, face=True):
+        """label: 0-4, or None. face=False: no face in the frame (never counts as relaxing)."""
+        confident = label if (face and label is not None and probability >= MIN_PROBABILITY) else None
+        actions = []
         if confident == self.current:
             self.other_since_ms = None
         else:
             if self.other_since_ms is None:
                 self.other_since_ms = now_ms
             if self.current is None or now_ms - self.other_since_ms >= FLICKER_MS:
-                # The old gesture really ended: the new one started when the interruption did.
-                start = now_ms if self.current is None else self.other_since_ms
-                self.current, self.started_ms = confident, start
+                # The held face really ended, when the interruption began.
+                if self.current is not None:
+                    actions += self._ended(self.other_since_ms, relaxed=face)
+                self.started_ms = now_ms if self.current is None else self.other_since_ms
+                self.current = confident
                 self.other_since_ms = None
                 self.fired = False
-
-        actions = []
-        rule = ACTIONS.get(self.current)
-        # Fires only on a frame where the gesture is really seen, never during an interruption.
-        seen = self.other_since_ms is None
-        if rule and seen and not self.fired and now_ms - self.started_ms >= rule['hold_ms']:
-            self.fired = True
-            if rule['action'] == 'pause':
-                self.paused = not self.paused
-                actions.append('resume' if not self.paused else 'pause')
-            elif not self.paused and now_ms - self.last_click_ms >= CLICK_COOLDOWN_MS:
-                self.last_click_ms = now_ms
-                actions.append(rule['action'])
+        if self.other_since_ms is None:  # really seen this frame: the hold continues
+            actions += self._holding(now_ms)
         return actions
 
-    def holding(self):
-        """The gesture being held toward an action, or None."""
-        if self.current in ACTIONS and not self.fired:
-            if ACTIONS[self.current]['action'] == 'pause' or not self.paused:
-                return self.current
-        return None
+    def _holding(self, now_ms):
+        held = now_ms - self.started_ms
+        face = self.current
+        if face is None or self.fired:
+            return []
+        if face == ROLE_PAUSE and held >= PAUSE_HOLD_MS:
+            self.fired = True
+            self.paused = not self.paused
+            return (self._stop_modes() + ['pause']) if self.paused else ['resume']
+        if self.paused:
+            return []
+        if face == ROLE_CLICK:
+            if self.dragging and held >= CLICK_HOLD_MS:
+                self.fired = True
+                self.dragging = False
+                return ['drag_end']
+            if not self.dragging and held >= DRAG_HOLD_MS:
+                self.fired = True
+                self.dragging = True
+                return ['drag_start']
+        if face == ROLE_RIGHT and held >= RIGHT_HOLD_MS and now_ms - self.last_click_ms >= CLICK_COOLDOWN_MS:
+            self.fired = True
+            self.last_click_ms = now_ms
+            return ['right_click']
+        if face == ROLE_SCROLL and held >= SCROLL_HOLD_MS and not self.scrolling:
+            self.fired = True
+            self.scrolling = True
+            return ['scroll_start']
+        return []
 
-    def progress(self, now_ms):
-        held = self.holding()
-        if held is None:
-            return 0.0
-        return min(1.0, (now_ms - self.started_ms) / ACTIONS[held]['hold_ms'])
+    def _ended(self, end_ms, relaxed):
+        held = end_ms - self.started_ms
+        actions = []
+        if self.current == ROLE_SCROLL and self.scrolling:
+            self.scrolling = False
+            actions.append('scroll_end')
+        # A click happens when the face is relaxed, not when the face is lost (looked away).
+        if (self.current == ROLE_CLICK and relaxed and not self.fired and not self.paused and not self.dragging
+                and held >= CLICK_HOLD_MS and end_ms - self.last_click_ms >= CLICK_COOLDOWN_MS):
+            self.last_click_ms = end_ms
+            actions.append('click')
+        return actions
+
+    def _stop_modes(self):
+        actions = []
+        if self.dragging:
+            self.dragging = False
+            actions.append('drag_end')  # never leave the button held down while paused
+        if self.scrolling:
+            self.scrolling = False
+            actions.append('scroll_end')
+        return actions
+
+    def release_all(self):
+        """The person grabbed the real mouse: let go of anything held."""
+        return self._stop_modes()
+
+    def hold_state(self, now_ms):
+        """(what, fraction 0-1) for the ring, or None. what: click / drop / right / scroll / pause.
+        For 'click' the fraction runs to the drag threshold; the click point is CLICK_HOLD_MS / DRAG_HOLD_MS."""
+        if self.scrolling:
+            return ('scroll', 1.0)
+        if self.current is None or self.fired:
+            return None
+        # While another label interrupts, the hold isn't over yet (it may be the face relaxing into a
+        # click): keep the ring, and the cursor frozen, until the end is confirmed.
+        held = (self.other_since_ms if self.other_since_ms is not None else now_ms) - self.started_ms
+        if self.current == ROLE_PAUSE:
+            return ('pause', min(1.0, held / PAUSE_HOLD_MS))
+        if self.paused:
+            return None
+        if self.current == ROLE_CLICK:
+            if self.dragging:
+                return ('drop', min(1.0, held / CLICK_HOLD_MS))
+            return ('click', min(1.0, held / DRAG_HOLD_MS))
+        if self.current == ROLE_RIGHT:
+            return ('right', min(1.0, held / RIGHT_HOLD_MS))
+        if self.current == ROLE_SCROLL:
+            return ('scroll', min(1.0, held / SCROLL_HOLD_MS))
+        return None
 
 
 # ======================================================================================
@@ -424,79 +453,160 @@ def dot_targets(count=POINTER_DOTS):
 # ======================================================================================
 
 class Tracker:
-    """Pointer and gesture predictions from the hub -> cursor moves and clicks.
+    """Pointer and gesture predictions from the hub -> cursor moves, clicks, drags and scrolling.
 
-    mouse: needs position (get/set) and click(); the real app passes pynput's mouse, tests a fake.
+    mouse: position (get/set), click(button), press(button), release(button), scroll(dx, dy),
+    with button 'left' or 'right'. The real app passes pynput's mouse, tests a fake.
     Call frame() once per camera frame with the two feature lists (None if no face).
     """
 
-    def __init__(self, hub, mouse, screen_width, screen_height):
+    def __init__(self, hub, mouse, screen_width, screen_height, pointer_model=None):
         self.hub = hub
         self.mouse = mouse
         self.width = screen_width
         self.height = screen_height
+        self.pointer_model = pointer_model or POINTER_MODEL
         self.filter_x = OneEuro()
         self.filter_y = OneEuro()
         self.actions = GestureActions()
         self.history = []          # (ms, x, y) of recent cursor positions, for freezing
-        self.frozen = None         # (x, y) while a gesture is being held
-        self.dwell_start = None    # (ms, x, y)
-        self.status = 'starting'   # tracking / paused / no face / not calibrated / hub error
-        self.cursor = None
+        self.frozen = None         # (x, y) while a face is being held
+        self.absolute = None       # filtered position the pointer model gives
+        self.cursor = None         # where the cursor should be (fine mode moves it slowly)
+        self.fine = False
+        self.slow_since = None
+        self.scroll_pitch = 0
+        self.dwell_start = None
         self.placed = None         # where we last put the cursor
         self.hands_until_ms = 0
-        self.log = []              # actions taken, (ms, action, x, y)
+        self.status = 'starting'   # tracking / fine / dragging / scrolling / paused / no face / not calibrated / ...
+        self.pointer_used = '-'    # which pointer model answered: ridge / mlp
+        self.gesture = None        # (label, probability x1000) of the last frame
+        self.hub_ms = 0.0          # round trip of this frame's requests
+        self.log = []              # actions taken: (ms, action, x, y)
+
+    # --- one frame ---------------------------------------------------------------------
 
     def frame(self, pointer, gesture, now_ms):
         if pointer is None or gesture is None:
             self.status = 'no face'
-            self.actions.update(None, 0, now_ms)
+            self.gesture = None
+            for action in self.actions.update(None, 0, now_ms, face=False):
+                self._do(action, now_ms)
             self.frozen = None
             self.filter_x.reset()
             self.filter_y.reset()
+            self.fine = False
             return
-        # Both requests go out before either reply is awaited: one round trip per frame, not two.
-        pointer_id = self.hub.send('PREDICT gaze ' + ' '.join(map(str, pointer)))
-        gesture_id = self.hub.send('PREDICT gest_blend ' + ' '.join(map(str, gesture)))
-        try:
-            point = self.hub.wait(pointer_id)
-        except HubError as error:
-            point = None
-            self.status = 'not calibrated' if error.code == 'NOT_READY' else 'hub error ' + error.code
-        try:
-            reply = self.hub.wait(gesture_id)
-            label, probability = int(reply[1]), int(reply[2 + int(reply[1])])
-        except HubError:
-            label, probability = None, 0
+        point, label, probability = self._ask_hub(pointer, gesture)
+        self.gesture = (label, probability) if label is not None else None
 
-        for action in self.actions.update(label, probability, now_ms):
+        if point is not None:
+            x = min(max(point[0] / 1000, 0.0), 1.0) * (self.width - 1)
+            y = min(max(point[1] / 1000, 0.0), 1.0) * (self.height - 1)
+            previous = self.absolute
+            self.absolute = (self.filter_x.filter(x, now_ms / 1000), self.filter_y.filter(y, now_ms / 1000))
+            self._update_cursor(previous, now_ms)
+
+        actions = self.actions.update(label, probability, now_ms)
+        hold = self.actions.hold_state(now_ms)
+        if hold is not None and hold[0] in ('click', 'drop', 'right', 'pause', 'scroll') and self.frozen is None \
+                and self.cursor is not None:
+            self.frozen = self._position_before(now_ms - FREEZE_BACK_MS)
+        if self.actions.scrolling and not any(a == 'scroll_start' for a in actions):
+            self._scroll(pointer)
+        for action in actions:
+            if action == 'scroll_start':
+                self.scroll_pitch = pointer[1]
             self._do(action, now_ms)
         if point is None:
             return
-        self.status = 'paused' if self.actions.paused else 'tracking'
-        x = min(max(int(point[1]) / 1000, 0.0), 1.0) * (self.width - 1)
-        y = min(max(int(point[2]) / 1000, 0.0), 1.0) * (self.height - 1)
-        x, y = self.filter_x.filter(x, now_ms / 1000), self.filter_y.filter(y, now_ms / 1000)
-        self.cursor = (x, y)
-        self.history.append((now_ms, x, y))
-        while self.history and now_ms - self.history[0][0] > 1000:
-            self.history.pop(0)
 
         if self.actions.paused:
+            self.status = 'paused'
             self.frozen = None
             self.placed = None  # the real mouse may be used while paused; that's not "hands on"
             return
         if self._hands_on(now_ms):
             self.status = 'hands on mouse'
+            for action in self.actions.release_all():
+                self._do(action, now_ms)
             return
-        if self.actions.holding() is not None:
-            if self.frozen is None:
-                self.frozen = self._position_before(now_ms - FREEZE_BACK_MS)
+        self.status = ('scrolling' if self.actions.scrolling else 'dragging' if self.actions.dragging
+                       else 'fine' if self.fine else 'tracking')
+        if hold is not None or self.actions.scrolling:
+            if self.frozen is not None:
                 self._move(self.frozen)
             return
         self.frozen = None
-        self._move((x, y))
-        self._dwell(x, y, now_ms)
+        self._move(self.cursor)
+        self._dwell(self.cursor, now_ms)
+
+    def _ask_hub(self, pointer, gesture):
+        """All requests go out before any reply is awaited: one round trip per frame."""
+        started = time.perf_counter()
+        numbers = ' '.join(map(str, pointer))
+        ids = {}
+        if self.pointer_model in ('mlp', 'auto'):
+            ids['mlp'] = self.hub.send('PREDICT_POINTER ' + numbers)
+        if self.pointer_model in ('ridge', 'auto'):
+            ids['ridge'] = self.hub.send('PREDICT gaze ' + numbers)
+        gesture_id = self.hub.send('PREDICT gest_blend ' + ' '.join(map(str, gesture)))
+        answers, errors = {}, []
+        for model, request_id in ids.items():
+            try:
+                reply = self.hub.wait(request_id)
+                answers[model] = (int(reply[0]), int(reply[1])) if model == 'mlp' else (int(reply[1]), int(reply[2]))
+            except HubError as error:
+                errors.append(error.code)
+        label, probability = None, 0
+        try:
+            reply = self.hub.wait(gesture_id)  # gest_blend <label> <p0..p4> <own> <others>
+            label = int(reply[1])
+            probability = int(reply[2 + label])
+        except HubError:
+            pass
+        self.hub_ms = (time.perf_counter() - started) * 1000
+        point = answers.get('mlp') or answers.get('ridge')
+        self.pointer_used = 'mlp' if 'mlp' in answers else ('ridge' if 'ridge' in answers else '-')
+        if point is None:
+            code = errors[0] if errors else 'NOT_READY'
+            self.status = 'not calibrated' if code == 'NOT_READY' else 'hub error ' + code
+        return point, label, probability
+
+    def _update_cursor(self, previous, now_ms):
+        """Absolute pointing, or fine mode: slow relative movement once the cursor settles."""
+        ax, ay = self.absolute
+        if self.cursor is None or previous is None or not FINE_MODE:
+            self.cursor = self.absolute
+        elif self.fine:
+            cx = self.cursor[0] + (ax - previous[0]) * FINE_GAIN
+            cy = self.cursor[1] + (ay - previous[1]) * FINE_GAIN
+            self.cursor = (min(max(cx, 0), self.width - 1), min(max(cy, 0), self.height - 1))
+            if math.hypot(ax - self.cursor[0], ay - self.cursor[1]) > FINE_EXIT_PX:
+                self.fine = False  # pointing somewhere else on purpose: follow the head again
+                self.cursor = self.absolute
+                self.slow_since = None
+        else:
+            self.cursor = self.absolute
+            dt = max(1e-3, self.filter_x.last_s - (self.history[-1][0] / 1000 if self.history else 0))
+            speed = math.hypot(ax - previous[0], ay - previous[1]) / dt
+            if speed < FINE_ENTER_SPEED:
+                self.slow_since = self.slow_since if self.slow_since is not None else now_ms
+                if now_ms - self.slow_since >= FINE_ENTER_MS and not self.actions.dragging:
+                    self.fine = True
+            else:
+                self.slow_since = None
+        self.history.append((now_ms, self.cursor[0], self.cursor[1]))
+        while self.history and now_ms - self.history[0][0] > 1000:
+            self.history.pop(0)
+
+    def _scroll(self, pointer):
+        change = pointer[1] - self.scroll_pitch  # head pitch: looking up makes it smaller
+        if abs(change) <= SCROLL_DEADZONE:
+            return
+        steps = min(SCROLL_MAX_STEPS, max(1, int(round((abs(change) - SCROLL_DEADZONE) * SCROLL_GAIN))))
+        self.mouse.scroll(0, steps if change < 0 else -steps)  # head up: scroll up
 
     def _move(self, where):
         self.mouse.position = where
@@ -517,9 +627,10 @@ class Tracker:
                 return (x, y)
         return self.history[0][1:] if self.history else self.cursor
 
-    def _dwell(self, x, y, now_ms):
-        if DWELL_CLICK_MS <= 0:
+    def _dwell(self, where, now_ms):
+        if DWELL_CLICK_MS <= 0 or where is None:
             return
+        x, y = where
         if self.dwell_start is None or math.hypot(x - self.dwell_start[1], y - self.dwell_start[2]) > DWELL_RADIUS_PX:
             self.dwell_start = (now_ms, x, y)
         elif now_ms - self.dwell_start[0] >= DWELL_CLICK_MS:
@@ -528,10 +639,19 @@ class Tracker:
 
     def _do(self, action, now_ms):
         where = self.frozen or self.cursor
-        if action == 'click':
-            if where is None or self.status != 'tracking':
-                return  # never click somewhere the pointer model didn't put the cursor
-            self._move(where)
-            self.mouse.click()
+        if action in ('click', 'right_click', 'drag_start', 'drag_end'):
+            if where is None or self.status.startswith(('not calibrated', 'hub error', 'starting')):
+                if action != 'drag_end':
+                    return  # never click somewhere the pointer model didn't put the cursor
+            elif action != 'drag_end' or self.status != 'hands on mouse':
+                self._move(where)
+            button = 'right' if action == 'right_click' else 'left'
+            if action in ('click', 'right_click'):
+                self.mouse.click(button)
+            elif action == 'drag_start':
+                self.mouse.press(button)
+                self.frozen = None  # the cursor follows the head while the button is down
+            else:
+                self.mouse.release(button)
         x, y = where if where else (-1, -1)
         self.log.append((now_ms, action, round(x), round(y)))

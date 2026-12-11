@@ -2,29 +2,42 @@
 
     webcam -> MediaPipe (here) -> 24 numbers -> hub (pointer + gesture models) -> OS cursor
 
-Setup (once):
-    uv venv app/.venv --python 3.12
+Setup (once, from the repo folder):
+    uv venv app/.venv --python 3.12 --python-preference only-managed
     uv pip install --python app/.venv -r app/requirements.txt
-Run:
+Run (from the repo folder):
     app/.venv/bin/python app/handsfree.py --port /dev/cu.usbserial-0001 --new-user --calibrate
-    app/.venv/bin/python app/handsfree.py --sim --new-user --calibrate    # no board: simulated hub
-                                                         # (build it first: pio run -e native)
+    app/.venv/bin/python app/handsfree.py --sim --new-user --calibrate    # no board: simulated hubs
+                                                         # (build them first: pio run -e native)
     app/.venv/bin/python app/handsfree.py --port ... --user A3            # returning user
-Add --dry-run to watch what it would do without moving the real cursor.
+    --dry-run       watch what it would do without moving the real cursor
+    --pointer mlp   use the federated MLP (Raft rounds) instead of the exact ridge model; or auto
+    --camera NAME   part of a camera's name; --list-cameras shows them ('auto' = the laptop's own)
+    --log           save per-frame timing to data/latency_<time>.csv
+The page http://localhost:8000/?app shows the mesh, the Raft rounds and this app's status.
 
-Default gestures (change them in core.py, ACTIONS):
-    hold a smile         -> left click (the ring fills first; the cursor holds still meanwhile)
-    hold brows raised    -> pause / resume (talk, eat, think without clicking)
-    use the real mouse   -> the app lets go of the cursor for a moment
+Faces (change them in settings.py):
+    smile, hold and relax  -> left click        (the ring fills green; the cursor holds still)
+    smile, hold longer     -> grab (drag); the next smile drops
+    wink, hold             -> right click
+    mouth open, hold       -> scroll: tilt the head up or down
+    eyebrows up, hold      -> pause / resume    (talk, eat, think without clicking)
+    use the real mouse     -> the app lets go of the cursor for a moment
 
 macOS asks for two permissions for the app that runs this (Terminal, iTerm, VS Code ...):
 Camera, and Accessibility (System Settings -> Privacy & Security -> Accessibility) to move the cursor.
-Quit: Ctrl+C in the terminal, or close the ring window (Cmd+Q while it's focused).
+Quit: Ctrl+C in the terminal (Cmd+Tab to the terminal first if the cursor is hard to use).
 """
 
 import argparse
+import base64
+import csv
+import hashlib
+import http.server
+import math
 import os
 import signal
+import socket
 import sys
 import threading
 import time
@@ -32,17 +45,24 @@ import time
 import core
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MODEL_PATH = os.path.join(HERE, '..', 'web', 'vendor', 'face_landmarker.task')
-SIM_PROGRAM = os.path.join(HERE, '..', '.pio', 'build', 'native', 'program')
+REPO = os.path.join(HERE, '..')
+MODEL_PATH = os.path.join(REPO, 'web', 'vendor', 'face_landmarker.task')
+SIM_PROGRAM = os.path.join(REPO, '.pio', 'build', 'native', 'program')
+HUB_PROTOCOL = 2       # firmware/face_app.h FACE_PROTOCOL this app speaks
 MIN_STEP_SAMPLES = 8   # a calibration step with fewer frames (face not seen) is repeated
 RING_SIZE = 34
-RING_OFFSET = 22   # the ring sits below-right of the cursor, so it never covers what you click
+RING_OFFSET = 22       # the ring sits below-right of the cursor, so it never covers what you click
+PAGE_PORT = 8000       # the web page (web/), served by this app
+SOCKET_PORT = 8765     # the page's read-only feed (web/app.js APP_SOCKET_PORT)
 
 COLORS = {
-    'tracking': '#2f6fd6', 'paused': '#8a94a3', 'no face': '#d64545', 'not calibrated': '#d64545',
-    'hands on mouse': '#8a94a3', 'calibrating': '#2f6fd6', 'starting': '#8a94a3',
+    'tracking': '#2f6fd6', 'fine': '#2f6fd6', 'dragging': '#e07b1a', 'scrolling': '#d0507a',
+    'paused': '#8a94a3', 'no face': '#d64545', 'not calibrated': '#d64545', 'hands on mouse': '#8a94a3',
+    'calibrating': '#2f6fd6', 'starting': '#8a94a3',
 }
-HOLD_COLORS = {core.SMILE: '#2e9e5b', core.BROWS: '#d99a1e'}
+HOLD_COLORS = {'click': '#2e9e5b', 'drop': '#e07b1a', 'right': '#8a4fd6', 'scroll': '#d0507a', 'pause': '#d99a1e'}
+FACE_TEXTS = ['Neutral face, look at the screen', 'Raise your eyebrows', 'Smile', 'Wink one eye (keep it closed)',
+              'Open your mouth']
 
 
 def now_ms():
@@ -50,14 +70,14 @@ def now_ms():
 
 
 # ======================================================================================
-# Mouse: pynput, or a stand-in that only remembers (--dry-run)
+# Mouse: pynput, or a stand-in that only prints (--dry-run)
 # ======================================================================================
 
 class RealMouse:
     def __init__(self):
         from pynput.mouse import Button, Controller
         self.controller = Controller()
-        self.button = Button.left
+        self.buttons = {'left': Button.left, 'right': Button.right}
 
     @property
     def position(self):
@@ -67,16 +87,37 @@ class RealMouse:
     def position(self, where):
         self.controller.position = (int(round(where[0])), int(round(where[1])))
 
-    def click(self):
-        self.controller.click(self.button)
+    def click(self, button='left'):
+        self.controller.click(self.buttons[button])
+
+    def press(self, button='left'):
+        self.controller.press(self.buttons[button])
+
+    def release(self, button='left'):
+        self.controller.release(self.buttons[button])
+
+    def scroll(self, dx, dy):
+        self.controller.scroll(dx, dy)
 
 
 class DryMouse:
     def __init__(self):
         self.position = (0, 0)
 
-    def click(self):
-        print(f'[dry run] click at {round(self.position[0])},{round(self.position[1])}')
+    def _say(self, what):
+        print(f'[dry run] {what} at {round(self.position[0])},{round(self.position[1])}')
+
+    def click(self, button='left'):
+        self._say(f'{button} click')
+
+    def press(self, button='left'):
+        self._say(f'{button} button down')
+
+    def release(self, button='left'):
+        self._say(f'{button} button up')
+
+    def scroll(self, dx, dy):
+        self._say(f'scroll {dy:+d}')
 
 
 def accessibility_ok():
@@ -91,6 +132,161 @@ def accessibility_ok():
 
 
 # ======================================================================================
+# Dashboard: serves web/ and streams the hub's lines to the page (read-only)
+# ======================================================================================
+
+class Dashboard:
+    """http://localhost:8000/?app shows the mesh map, the Raft rounds and this app's status.
+
+    A tiny WebSocket server (RFC 6455, text frames out only) so no extra package is needed.
+    Only listens on localhost.
+    """
+
+    GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+
+    def __init__(self):
+        self.clients = []
+        self.lock = threading.Lock()
+        self.ok = True
+        try:
+            handler = lambda *a, **k: _QuietHandler(*a, directory=os.path.join(REPO, 'web'), **k)  # noqa: E731
+            self.http = http.server.ThreadingHTTPServer(('127.0.0.1', PAGE_PORT), handler)
+            threading.Thread(target=self.http.serve_forever, daemon=True).start()
+            self.listener = socket.create_server(('127.0.0.1', SOCKET_PORT))
+            threading.Thread(target=self._accept, daemon=True).start()
+        except OSError as error:
+            self.ok = False
+            print(f'dashboard off ({error}); is another copy running?')
+
+    def _accept(self):
+        while True:
+            try:
+                connection, _ = self.listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handshake, args=(connection,), daemon=True).start()
+
+    def _handshake(self, connection):
+        try:
+            request = connection.recv(4096).decode('latin-1')
+            key = [line.split(':', 1)[1].strip() for line in request.split('\r\n')
+                   if line.lower().startswith('sec-websocket-key:')]
+            if not key:
+                connection.close()
+                return
+            accept = base64.b64encode(hashlib.sha1((key[0] + self.GUID).encode()).digest()).decode()
+            connection.sendall(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n'
+                                f'Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n').encode())
+            with self.lock:
+                self.clients.append(connection)
+            for line in self.hello_lines:
+                self._send(connection, line)
+            while connection.recv(1024):  # the page sends nothing but a close frame; wait for it
+                pass
+        except OSError:
+            pass
+        self._drop(connection)
+
+    hello_lines = []
+
+    def _send(self, connection, text):
+        data = text.encode()
+        if len(data) < 126:
+            header = bytes([0x81, len(data)])
+        else:
+            header = bytes([0x81, 126]) + len(data).to_bytes(2, 'big')
+        connection.sendall(header + data)
+
+    def _drop(self, connection):
+        with self.lock:
+            if connection in self.clients:
+                self.clients.remove(connection)
+        try:
+            connection.close()
+        except OSError:
+            pass
+
+    def send(self, line):
+        with self.lock:
+            clients = list(self.clients)
+        for connection in clients:
+            try:
+                self._send(connection, line)
+            except OSError:
+                self._drop(connection)
+
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def end_headers(self):
+        self.send_header('Cache-Control', 'no-cache')  # always the current page, never a stale copy
+        super().end_headers()
+
+
+# ======================================================================================
+# Choosing the camera
+# ======================================================================================
+
+def list_cameras():
+    """[(OpenCV index, name, external)] without opening any camera.
+
+    external = attached over USB (a display's camera, a webcam) or an iPhone. On macOS both an Apple
+    display's camera and the laptop's report "built-in", so this uses the model ID: USB cameras
+    report "UVC Camera ...". OpenCV numbers cameras sorted by their unique ID; the same sort is used
+    here so the two lists line up (checked by name).
+    """
+    import cv2
+    try:
+        found = [(d.cam_idx, d.cam_name) for d in cv2.videoio_registry.enumerateDevices(cv2.CAP_AVFOUNDATION
+                 if sys.platform == 'darwin' else cv2.CAP_ANY)]
+    except Exception:
+        found = []
+    external = {}
+    if sys.platform == 'darwin':
+        try:
+            import AVFoundation as AV
+            devices = list(AV.AVCaptureDevice.devicesWithMediaType_(AV.AVMediaTypeVideo)) + \
+                list(AV.AVCaptureDevice.devicesWithMediaType_(AV.AVMediaTypeMuxed))
+            devices.sort(key=lambda d: str(d.uniqueID()))
+            for index, device in enumerate(devices):
+                model = str(device.modelID())
+                kind = str(device.deviceType())
+                external[index] = (str(device.localizedName()), model.startswith('UVC') or 'Continuity' in kind
+                                   or 'iPhone' in model)
+        except Exception:
+            pass
+    cameras = []
+    for index, name in found:
+        av_name, is_external = external.get(index, (name, None))
+        if av_name != name or is_external is None:
+            is_external = '(' in name or 'iphone' in name.lower()  # "(Display)", "(дисплей)", iPhone
+        cameras.append((index, name, is_external))
+    return cameras
+
+
+def choose_camera(wanted):
+    """(what to pass to cv2.VideoCapture, a name to print)."""
+    if os.path.isfile(str(wanted)):
+        return wanted, f'video file {wanted}'
+    cameras = list_cameras()
+    if str(wanted).isdigit():
+        index = int(wanted)
+        names = [name for i, name, _ in cameras if i == index]
+        return index, f'{index}: {names[0] if names else "(unknown name)"}'
+    if wanted == 'auto':
+        own = [c for c in cameras if not c[2]]
+        pick = own[0] if own else (cameras[0] if cameras else (0, 'camera 0', False))
+        return pick[0], f'{pick[0]}: {pick[1]}' + ('' if own else ' (no built-in camera found)')
+    matches = [c for c in cameras if str(wanted).lower() in c[1].lower()]
+    if not matches:
+        raise RuntimeError(f'No camera name contains "{wanted}". Cameras: ' +
+                           ', '.join(f'{i}: {n}' for i, n, _ in cameras))
+    return matches[0][0], f'{matches[0][0]}: {matches[0][1]}'
+
+
+# ======================================================================================
 # Camera + MediaPipe + hub, on a worker thread
 # ======================================================================================
 
@@ -100,16 +296,20 @@ class Worker:
     The UI thread only reads `ui` (a dict, replaced as a whole, so reading it needs no lock).
     """
 
-    def __init__(self, hub, mouse, screen_size, camera_index, calibrate):
+    def __init__(self, hub, mouse, screen_size, args, calibrate, dashboard):
         self.hub = hub
-        self.tracker = core.Tracker(hub, mouse, *screen_size)
-        self.camera_index = camera_index
+        self.tracker = core.Tracker(hub, mouse, *screen_size, pointer_model=args.pointer)
+        self.camera_index = args.camera
+        self.dots = args.dots
         self.calibrate = calibrate      # list of 'pointer' / 'gestures' still to do
+        self.dashboard = dashboard
         self.stop = threading.Event()
         self.error = None
         self.ui = {'mode': 'starting', 'status': 'starting'}
         self.frames = 0
-        self.frame_ms = []              # camera frame -> cursor moved, for the latency line
+        self.timing = []                # per frame: camera wait, MediaPipe, hub, total (ms)
+        self.log_rows = [] if args.log else None
+        self.raft = None
 
     def run(self):
         try:
@@ -133,7 +333,8 @@ class Worker:
         import mediapipe as mp
         from mediapipe.tasks.python import BaseOptions, vision
         self.cv2, self.mp = cv2, mp
-        source = int(self.camera_index) if str(self.camera_index).isdigit() else self.camera_index
+        source, name = choose_camera(self.camera_index)
+        print(f'camera: {name}')
         self.camera = cv2.VideoCapture(source)
         if not self.camera.isOpened():
             raise RuntimeError('Camera did not open. On macOS: allow Camera for this terminal app, '
@@ -151,8 +352,10 @@ class Worker:
         self.last_timestamp = 0
 
     def next_frame(self):
-        """(pointer features, gesture features, frame time ms); features None if no usable face."""
+        """(pointer features, gesture features, frame time ms, timing); features None if no face."""
+        before = time.perf_counter()
         ok, image = self.camera.read()
+        read = time.perf_counter()
         taken = now_ms()
         if not ok:
             raise RuntimeError('Camera stopped giving frames (unplugged, or permission revoked).')
@@ -162,16 +365,17 @@ class Worker:
         result = self.landmarker.detect_for_video(self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb),
                                                   timestamp)
         self.frames += 1
+        pointer, gesture = None, None
         face = core.largest_face(result.face_landmarks)
-        if face < 0 or not result.face_blendshapes or not result.facial_transformation_matrixes:
-            return None, None, taken
-        scores = {c.category_name: c.score for c in result.face_blendshapes[face]}
-        matrix = [list(row) for row in result.facial_transformation_matrixes[face]]
-        height, width = image.shape[:2]
-        pointer = core.pointer_features(result.face_landmarks[face], width, height, matrix, scores)
-        if pointer is None:
-            return None, None, taken
-        return pointer, core.blend_features(scores), taken
+        if face >= 0 and result.face_blendshapes and result.facial_transformation_matrixes:
+            scores = {c.category_name: c.score for c in result.face_blendshapes[face]}
+            matrix = [list(row) for row in result.facial_transformation_matrixes[face]]
+            height, width = image.shape[:2]
+            pointer = core.pointer_features(result.face_landmarks[face], width, height, matrix, scores)
+            gesture = core.blend_features(scores) if pointer is not None else None
+        timing = {'camera_wait_ms': (read - before) * 1000, 'mediapipe_ms': (time.perf_counter() - read) * 1000,
+                  'read_done': read}
+        return pointer, gesture, taken, timing
 
     # --- calibration -----------------------------------------------------------------
 
@@ -186,7 +390,8 @@ class Worker:
             added_before = added
             start = now_ms()
             while not self.stop.is_set():
-                pointer, gesture, taken = self.next_frame()
+                pointer, gesture, taken, _ = self.next_frame()
+                self._forward_events()
                 elapsed = taken - start
                 if elapsed >= settle_ms + record_ms:
                     break
@@ -207,40 +412,74 @@ class Worker:
     def _calibrate_pointer(self):
         session = self.hub.request('SESSION gaze')[0]
         steps = [({'kind': 'dot', 'target': target, 'text': 'Point your nose at the dot'}, target,
-                  core.DOT_SETTLE_MS, core.DOT_RECORD_MS) for target in core.dot_targets()]
+                  core.DOT_SETTLE_MS, core.DOT_RECORD_MS) for target in core.dot_targets(self.dots)]
         added = self._record(session, steps,
                              lambda s, t, p, g: f'ADD {s} {t[0]} {t[1]} ' + ' '.join(map(str, p)))
         print(f'pointer calibration: {added} samples at {len(steps)} dots')
+        try:
+            self.hub.request('ROUND')  # the MLP's training rounds start now, not at the next heartbeat
+        except core.HubError:
+            pass
 
     def _calibrate_gestures(self):
         session = self.hub.request('SESSION gest_blend')[0]
-        texts = ['Neutral face, look at the screen', 'Raise your eyebrows', 'Smile']
-        steps = [({'kind': 'face', 'text': texts[label], 'label': label}, label,
-                  core.GESTURE_SETTLE_MS, core.GESTURE_RECORD_MS) for label in range(3)]
+        steps = [({'kind': 'face', 'text': FACE_TEXTS[label], 'label': label}, label,
+                  core.GESTURE_SETTLE_MS, core.GESTURE_RECORD_MS) for label in range(len(core.GESTURES))]
         added = self._record(session, steps,
                              lambda s, label, p, g: f'ADD {s} {label} ' + ' '.join(map(str, g)))
         print(f'gesture calibration: {added} samples')
 
     # --- tracking ----------------------------------------------------------------------
 
+    def _forward_events(self):
+        """Hub lines with id 0 (mesh, peers, Raft) go to the page; Raft changes are printed."""
+        while True:
+            try:
+                line = self.hub.events.get_nowait()
+            except Exception:
+                return
+            if self.dashboard is not None:
+                self.dashboard.send('0 ' + line)
+            fields = line.split()
+            if fields[:2] == ['EVENT', 'RAFT'] and len(fields) >= 20:
+                summary = (fields[4], fields[9], fields[10], fields[11])  # leader, model round, samples, ready
+                if summary != self.raft:
+                    self.raft = summary
+                    error = int(fields[13])
+                    print(f'pointer MLP: leader {fields[4]}, model of round {fields[9]} ({fields[10]} samples)'
+                          f'{", error " + format(error / 10, ".1f") + "% of screen here" if error >= 0 else ""}'
+                          f'{"" if fields[11] == "1" else " - not ready"}')
+
     def _track(self):
-        last_status, logged = None, 0
+        last_status, logged, last_feed = None, 0, 0
         while not self.stop.is_set():
             if not self.hub.connected:
                 raise RuntimeError('The hub disconnected (USB cable, or the board restarted).')
-            pointer, gesture, taken = self.next_frame()
+            pointer, gesture, taken, timing = self.next_frame()
             tracker = self.tracker
             tracker.frame(pointer, gesture, taken)
-            self.frame_ms.append(now_ms() - taken)
-            self.frame_ms = self.frame_ms[-300:]
+            total = (time.perf_counter() - timing['read_done']) * 1000
+            row = (taken, round(timing['camera_wait_ms'], 2), round(timing['mediapipe_ms'], 2),
+                   round(tracker.hub_ms, 2) if pointer is not None else 0, round(total, 2), tracker.status,
+                   tracker.pointer_used)
+            self.timing.append(row)
+            self.timing = self.timing[-600:]
+            if self.log_rows is not None:
+                self.log_rows.append(row)
             t = now_ms()
-            self.ui = {'mode': 'tracking', 'status': tracker.status, 'cursor': tracker.cursor,
-                       'hold': tracker.actions.holding(), 'progress': tracker.actions.progress(t)}
+            self.ui = {'mode': 'tracking', 'status': tracker.status, 'hold': tracker.actions.hold_state(t)}
+            self._forward_events()
+            if self.dashboard is not None and t - last_feed >= 200:
+                last_feed = t
+                label, probability = tracker.gesture if tracker.gesture else (-1, 0)
+                x, y = tracker.cursor if tracker.cursor else (-1, -1)
+                self.dashboard.send(f'0 APP STATUS {tracker.status.replace(" ", "_")} {label} {probability // 10} '
+                                    f'{round(x)} {round(y)} {tracker.pointer_used} {round(total)}')
             if tracker.status != last_status:
                 print('status:', tracker.status)
                 last_status = tracker.status
             for when, action, x, y in tracker.log[logged:]:
-                print(f'{action} at {x},{y}')
+                print(f'{action.replace("_", " ")} at {x},{y}')
             logged = len(tracker.log)
 
 
@@ -298,16 +537,25 @@ class Ui:
         c.delete('all')
         status = ui.get('status', 'starting')
         color = COLORS.get(status, '#8a94a3')
-        c.create_oval(4, 4, s - 4, s - 4, outline=color, width=2)
+        c.create_oval(4, 4, s - 4, s - 4, outline=color, width=1 if status == 'fine' else 2)
         hold = ui.get('hold')
         if hold is not None:
-            c.create_arc(4, 4, s - 4, s - 4, start=90, extent=-359.9 * ui.get('progress', 0),
-                         style='arc', outline=HOLD_COLORS.get(hold, color), width=5)
+            what, fraction = hold
+            c.create_arc(4, 4, s - 4, s - 4, start=90, extent=-359.9 * fraction, style='arc',
+                         outline=HOLD_COLORS.get(what, color), width=5)
+            if what == 'click':  # tick where the click point is; past it, letting go clicks
+                angle = 90 - 360 * core.CLICK_HOLD_MS / core.DRAG_HOLD_MS
+                r = s / 2 - 4
+                cx = s / 2 + r * math.cos(math.radians(angle))
+                cy = s / 2 - r * math.sin(math.radians(angle))
+                c.create_oval(cx - 2, cy - 2, cx + 2, cy + 2, fill='#1d2733', outline='')
         if status == 'paused':
             c.create_line(13, 11, 13, s - 11, fill=color, width=3)
             c.create_line(s - 13, 11, s - 13, s - 11, fill=color, width=3)
-        elif status in ('no face', 'not calibrated'):
+        elif status in ('no face', 'not calibrated') or status.startswith('hub error'):
             c.create_line(11, 11, s - 11, s - 11, fill=color, width=2)
+        elif status == 'dragging':
+            c.create_oval(s / 2 - 5, s / 2 - 5, s / 2 + 5, s / 2 + 5, fill=color, outline='')
         x, y = self.mouse.position
         self.root.geometry(f'+{int(x) + RING_OFFSET}+{int(y) + RING_OFFSET}')
 
@@ -355,6 +603,9 @@ def connect(args):
         # The board may have restarted when the port opened: wait for its BOOT line, then retry.
         time.sleep(2.0)
         hello = hub.request('HELLO 1', timeout=3.0)
+    if int(hello[1]) != HUB_PROTOCOL:
+        sys.exit(f'Hub {hello[0]} speaks protocol {hello[1]}; this app needs {HUB_PROTOCOL}. '
+                 'Reflash the board with the current firmware (all boards: the formats changed).')
     print(f'hub {hello[0]} (protocol {hello[1]}){" simulated" if args.sim else ""}')
     if args.user:
         user = core.parse_user(args.user)
@@ -363,6 +614,7 @@ def connect(args):
         user = int(hub.request('NEW_USER')[0])
     print(f'user {core.user_name(user)} (remember it to come back: --user {core.user_name(user)})')
     hub.request(f'LAMBDA {args.shared}')
+    Dashboard.hello_lines = [f'0 APP HUB {hello[0]}']
     return hub, user
 
 
@@ -376,26 +628,71 @@ def missing_calibration(hub):
             raise
         missing.append('pointer')
     counts = [int(v) for v in hub.request('COUNTS gest_blend')[1:]]
-    if any(counts[c] + counts[3 + c] == 0 for c in range(3)):
+    classes = len(core.GESTURES)
+    if any(counts[c] + counts[classes + c] == 0 for c in range(classes)):
         missing.append('gestures')
     return missing
 
 
+def save_log(rows):
+    os.makedirs(os.path.join(REPO, 'data'), exist_ok=True)
+    path = os.path.join(REPO, 'data', time.strftime('latency_%Y%m%d_%H%M%S.csv'))
+    with open(path, 'w', newline='') as out:
+        writer = csv.writer(out)
+        writer.writerow(['time_ms', 'camera_wait_ms', 'mediapipe_ms', 'hub_ms', 'frame_to_cursor_ms', 'status',
+                         'pointer_model'])
+        writer.writerows(rows)
+    return path
+
+
+def summarize(timing):
+    def median(values):
+        values = sorted(values)
+        return values[len(values) // 2] if values else 0
+
+    def p95(values):
+        values = sorted(values)
+        return values[int(len(values) * 0.95)] if values else 0
+    faces = [row for row in timing if row[3] > 0]
+    print(f'timing over {len(timing)} frames ({len(faces)} with a face), median / 95%:')
+    print(f'  MediaPipe + features   {median([r[2] for r in timing]):5.1f} / {p95([r[2] for r in timing]):5.1f} ms')
+    print(f'  hub round trip         {median([r[3] for r in faces]):5.1f} / {p95([r[3] for r in faces]):5.1f} ms')
+    print(f'  frame ready -> cursor  {median([r[4] for r in timing]):5.1f} / {p95([r[4] for r in timing]):5.1f} ms')
+    print(f'  (plus the camera itself, not measurable here; waiting for frames: median '
+          f'{median([r[1] for r in timing]):.1f} ms)')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    where = parser.add_mutually_exclusive_group(required=True)
+    where = parser.add_mutually_exclusive_group()
     where.add_argument('--port', help='the hub on USB serial, e.g. /dev/cu.usbserial-0001')
-    where.add_argument('--sim', action='store_true', help='a simulated hub (no board)')
-    who = parser.add_mutually_exclusive_group(required=True)
+    where.add_argument('--sim', action='store_true', help='simulated hubs (no board)')
+    who = parser.add_mutually_exclusive_group()
     who.add_argument('--user', help='your user ID, e.g. A3')
     who.add_argument('--new-user', action='store_true', help='get a new user ID from the hub')
     parser.add_argument('--calibrate', nargs='?', const='all', choices=['all', 'pointer', 'gestures'],
                         help='calibrate first (default: only what the hub has no calibration for)')
+    parser.add_argument('--dots', type=int, default=core.POINTER_DOTS, choices=[3, 5, 9],
+                        help='pointer calibration dots (default %(default)s)')
+    parser.add_argument('--pointer', default=core.POINTER_MODEL, choices=['ridge', 'mlp', 'auto'],
+                        help='pointer model: exact ridge (CRDT), federated MLP (Raft rounds), or auto')
     parser.add_argument('--shared', type=int, default=1000,
                         help="weight of other people's calibration x1000 (default 1000; 0 = only yours)")
-    parser.add_argument('--camera', default='0', help='camera number, or a video file to replay')
+    parser.add_argument('--camera', default='auto',
+                        help="'auto' (the laptop's own camera), a number, part of a camera's name, "
+                             "or a video file to replay")
+    parser.add_argument('--list-cameras', action='store_true', help='list the cameras and exit')
     parser.add_argument('--dry-run', action='store_true', help="don't move or click the real cursor")
+    parser.add_argument('--log', action='store_true', help='save per-frame timing to data/latency_<time>.csv')
+    parser.add_argument('--no-dashboard', action='store_true', help="don't serve the page on localhost")
     args = parser.parse_args()
+    if args.list_cameras:
+        source, name = choose_camera('auto')
+        for index, camera, external in list_cameras():
+            print(f'{index}: {camera}{"   (external)" if external else ""}{"   <- auto" if index == source else ""}')
+        return
+    if not (args.port or args.sim) or not (args.user or args.new_user):
+        parser.error('give --port or --sim, and --user or --new-user')
 
     import tkinter as tk
     root = tk.Tk()
@@ -414,8 +711,11 @@ def main():
             print('WARNING: no Accessibility permission, so the cursor will not move. Allow this terminal app in\n'
                   '  System Settings -> Privacy & Security -> Accessibility, then restart it.')
         mouse = RealMouse()
+    dashboard = None if args.no_dashboard else Dashboard()
+    if dashboard is not None and dashboard.ok:
+        print(f'dashboard: http://localhost:{PAGE_PORT}/?app')
 
-    worker = Worker(hub, mouse, screen, args.camera, calibrate)
+    worker = Worker(hub, mouse, screen, args, calibrate, dashboard)
     thread = threading.Thread(target=worker.run, daemon=True)
     thread.start()
     Ui(worker, mouse, root)
@@ -423,11 +723,16 @@ def main():
     root.mainloop()
     worker.stop.set()
     thread.join(timeout=2)
+    if getattr(worker.tracker.actions, 'dragging', False):
+        try:
+            mouse.release('left')  # never leave the button held down
+        except Exception:
+            pass
     hub.close()
-    if worker.frame_ms:
-        ordered = sorted(worker.frame_ms)
-        print(f'camera frame -> cursor: median {ordered[len(ordered) // 2]} ms, '
-              f'95% {ordered[int(len(ordered) * 0.95)]} ms ({len(ordered)} frames)')
+    if worker.timing:
+        summarize(worker.timing)
+    if worker.log_rows:
+        print('timing log:', save_log(worker.log_rows))
     if worker.error:
         sys.exit(f'error: {worker.error}')
 

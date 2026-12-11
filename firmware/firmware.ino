@@ -28,6 +28,7 @@
 #include "flash_store.h"
 #include "src/meshstate/models.h"
 #include "src/meshstate/replica.h"
+#include "src/meshstate/rounds.h"
 #include "src/meshstate/sync.h"
 
 #if APP_MODE == APP_DIGITS
@@ -49,6 +50,12 @@ using namespace meshstate;
 FlashStore store;
 Replica* replica = nullptr;
 SyncEngine* sync_engine = nullptr;
+#if APP_MODE == APP_FACE
+// The pointer model's training rounds (~11 KB, also allocated once).
+RoundEngine* round_engine = nullptr;
+FlashRoundStore round_store;
+FlashSampleStore sample_store;
+#endif
 
 // Scratch for reading slots back (status page, benchmark): too big for the stack.
 uint8_t slot_buffer[MAX_ENCODED_SLOT_BYTES];
@@ -525,10 +532,19 @@ static void mesh_step(TickType_t wait) {
     xSemaphoreTake(state_lock, portMAX_DELAY);
     for (int handled = 0; have_packet && handled < 16; handled++) {  // bounded, then tick
         face_app.on_radio_packet(packet.data, packet.length, packet.rssi, now);
-        sync_engine->on_packet(packet.data, packet.length, now);
+        if (is_round_packet(packet.data, packet.length)) {
+            if (round_engine != nullptr) {
+                round_engine->on_packet(packet.data, packet.length, now);
+            }
+        } else {
+            sync_engine->on_packet(packet.data, packet.length, now);
+        }
         have_packet = xQueueReceive(radio_queue, &packet, 0) == pdTRUE;
     }
     sync_engine->tick(now);
+    if (round_engine != nullptr) {
+        round_engine->tick(now);  // Raft, and a bounded slice of local training
+    }
     if (now - last_save_ms >= SAVE_INTERVAL_MS) {
         replica->flush();  // open sessions: only saved versions are ever sent to other boards
         last_save_ms = now;
@@ -594,6 +610,17 @@ static void face_setup() {
     sync_engine->begin(replica, APP_MODE, radio_send, on_sync_event, nullptr, millis());
     face_app.begin(BOARD_LETTER, APP_MODE, replica, sync_engine, serial_write_line, micros_now, nullptr);
     face_app.set_lock(take_state, give_state);
+    round_engine = new (std::nothrow) RoundEngine();
+    if (round_engine == nullptr) {
+        Serial.println("# not enough memory for the pointer model rounds: PREDICT_POINTER is off");
+    } else {
+        sample_store.begin();
+        round_engine->begin(uint8_t(DEVICE_ID), RAFT_MEMBERS, replica, &sample_store, &round_store, radio_send,
+                            nullptr, millis());
+        face_app.set_rounds(round_engine);
+        Serial.printf("# pointer rounds: member=%d, %d raw samples here, RoundEngine %u bytes\n",
+                      round_engine->is_member() ? 1 : 0, sample_store.count(), unsigned(sizeof(RoundEngine)));
+    }
 
     Serial.printf("# hub %c ready (face mode, mesh side on core %d)\n", BOARD_LETTER, SYNC_ON_CORE0 ? 0 : 1);
     Serial.printf("# heap while running: free=%u largest_block=%u\n", unsigned(ESP.getFreeHeap()),

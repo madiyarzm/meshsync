@@ -20,6 +20,8 @@
     --neutral: #7d8c98;
     --brows: #c98a12;
     --smile: #0f9a80;
+    --wink: #8a4fd6;
+    --mouth: #d0507a;
     --danger: #bf3a30;
     --danger-soft: #fbeceb;
     --ok: #1d8a52;
@@ -108,6 +110,7 @@
   @media (max-width: 560px) { .readout { grid-template-columns: minmax(0, 1fr); } }
   .word { font-size: clamp(34px, 3.3vw, 54px); font-weight: 700; letter-spacing: -0.035em; line-height: 1.02; color: var(--ink); transition: color .12s; }
   .word.g0 { color: var(--neutral); } .word.g1 { color: var(--brows); } .word.g2 { color: var(--smile); }
+  .word.g3 { color: var(--wink); } .word.g4 { color: var(--mouth); }
   .word.idle { font-size: 26px; letter-spacing: -0.01em; color: var(--faint); font-weight: 600; }
   .sure { color: var(--muted); font-size: 14px; margin-top: 4px; min-height: 21px; }
   .bars { display: grid; grid-template-columns: auto minmax(0, 1fr) 42px; gap: 9px 12px; align-items: center; font-size: 14px; }
@@ -116,6 +119,7 @@
   .bars i { display: block; height: 12px; border-radius: 6px; background: var(--sunken); overflow: hidden; }
   .bars i b { display: block; height: 100%; width: 0; transition: width .1s; }
   .bars .v0 b { background: var(--neutral); } .bars .v1 b { background: var(--brows); } .bars .v2 b { background: var(--smile); }
+  .bars .v3 b { background: var(--wink); } .bars .v4 b { background: var(--mouth); }
   .bars em { font-style: normal; text-align: right; font-weight: 600; }
   .readout .footer { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 300px); gap: 16px; align-items: end; border-top: 1px solid var(--rule); padding-top: 14px; }
   @media (max-width: 560px) { .readout .footer { grid-template-columns: minmax(0, 1fr); } }
@@ -157,6 +161,10 @@
   .delete-row { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--rule); }
   .confirm { margin-top: 10px; padding: 12px; border-radius: 10px; background: var(--danger-soft); font-size: 14px; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+  .raft-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 16px; margin-top: 10px; }
+  .raft-grid .label { display: block; color: var(--muted); font-size: 12px; }
+  .raft-grid b { font-size: 17px; }
+  .app-status { border-top: 1px solid var(--rule); margin-top: 14px; padding-top: 12px; }
   th { text-align: left; font-weight: 600; color: var(--muted); padding: 6px 8px 6px 0; border-bottom: 1px solid var(--rule); }
   td { padding: 6px 8px 6px 0; border-bottom: 1px solid var(--sunken); }
   tr:last-child td { border-bottom: 0; }
@@ -340,6 +348,7 @@
             <button class="btn primary" id="connect-serial">Connect</button>
             <button class="btn" id="reconnect" hidden>Reconnect</button>
             <button class="btn quiet" id="connect-sim">Simulate</button>
+            <button class="btn quiet" id="connect-app" title="When app/handsfree.py runs, it owns the USB hub; this page then only watches">Watch desktop app</button>
           </div>
           <p class="status-line" id="connect-status"></p>
         </div>
@@ -387,13 +396,13 @@
           <h2>Calibration</h2>
           <p class="lead">Hold each gesture for 3 seconds when prompted.</p>
           <div class="row">
-            <button class="btn primary" id="calib-all">Calibrate all gestures (15 s)</button>
+            <button class="btn primary" id="calib-all">Calibrate all gestures (30 s)</button>
             <button class="btn" id="calib-stop" hidden>Stop</button>
             <button class="btn quiet" id="calib-skip">Use shared calibration</button>
           </div>
           <div class="row" style="margin-top:10px">
             <span class="note" style="margin:0">Add samples:</span>
-            <button class="btn small" id="calib-0">Neutral</button><button class="btn small" id="calib-1">Brows raised</button><button class="btn small" id="calib-2">Smile</button>
+            <button class="btn small" id="calib-0">Neutral</button><button class="btn small" id="calib-1">Brows raised</button><button class="btn small" id="calib-2">Smile</button><button class="btn small" id="calib-3">Wink</button><button class="btn small" id="calib-4">Mouth open</button>
           </div>
           <p class="note" id="skip-row" hidden><span id="skip-text"></span></p>
           <p class="status-line" id="calib-prompt"></p>
@@ -410,6 +419,8 @@
         <span id="name-0">Neutral</span><i class="v0"><b id="bar-0"></b></i><em id="barv-0"></em>
         <span id="name-1">Brows raised</span><i class="v1"><b id="bar-1"></b></i><em id="barv-1"></em>
         <span id="name-2">Smile</span><i class="v2"><b id="bar-2"></b></i><em id="barv-2"></em>
+        <span id="name-3">Wink</span><i class="v3"><b id="bar-3"></b></i><em id="barv-3"></em>
+        <span id="name-4">Mouth open</span><i class="v4"><b id="bar-4"></b></i><em id="barv-4"></em>
       </div>
       <div class="footer">
         <p class="source" id="pred-samples"></p>
@@ -435,6 +446,24 @@
         <div class="head"><p style="margin:0">Simulation: three hubs in a line. A and C connect only through B. 10% packet loss.</p><button class="btn small" id="sim-exit" style="white-space:nowrap">Switch to USB hub</button></div>
         <div class="row"><span class="label">USB connected to</span><span class="row" id="sim-attach"></span></div>
         <div class="row"><span class="label">Radio links</span><span class="row" id="sim-links"></span></div>
+      </div>
+    </section>
+
+    <section class="panel" aria-label="Pointer model" id="raft-panel" hidden>
+      <div class="head"><h2>Pointer model</h2><span class="note" style="margin:0" id="raft-note"></span></div>
+      <p class="headline" id="raft-headline"></p>
+      <div class="raft-grid">
+        <div><span class="label">Leader</span><b id="raft-leader">–</b></div>
+        <div><span class="label">Term</span><b id="raft-term">–</b></div>
+        <div><span class="label">Round</span><b id="raft-round">–</b></div>
+        <div><span class="label">Model</span><b id="raft-model">–</b></div>
+        <div><span class="label">Error, this hub</span><b id="raft-error">–</b></div>
+        <div><span class="label">Hubs reachable</span><b id="raft-online">–</b></div>
+      </div>
+      <p class="note" style="margin-top:12px">Gestures are shared sums: every hub merges them exactly, and they keep learning when the mesh is split. The pointer network can't be merged like that, so hubs train it in rounds that Raft agrees on: only a majority of hubs can finish a round.</p>
+      <div class="app-status" id="app-status" hidden>
+        <p class="note" style="margin:0 0 6px">Desktop app (controls the cursor)</p>
+        <p class="headline" id="app-line" style="margin:0"></p>
       </div>
     </section>
 

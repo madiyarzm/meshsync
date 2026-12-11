@@ -7,6 +7,7 @@ same FaceApp code as a board.
 import math
 import os
 import random
+import time
 import unittest
 from types import SimpleNamespace
 
@@ -20,10 +21,24 @@ WIDTH, HEIGHT = 1440, 900
 class FakeMouse:
     def __init__(self):
         self.position = (0, 0)
-        self.clicks = []
+        self.clicks = []     # (button, x, y)
+        self.pressed = []    # ('press'|'release', button, x, y)
+        self.scrolled = 0
 
-    def click(self):
-        self.clicks.append(tuple(round(v) for v in self.position))
+    def _where(self):
+        return tuple(round(v) for v in self.position)
+
+    def click(self, button='left'):
+        self.clicks.append((button, *self._where()))
+
+    def press(self, button='left'):
+        self.pressed.append(('press', button, *self._where()))
+
+    def release(self, button='left'):
+        self.pressed.append(('release', button, *self._where()))
+
+    def scroll(self, dx, dy):
+        self.scrolled += dy
 
 
 # --- synthetic faces ------------------------------------------------------------------
@@ -43,6 +58,10 @@ def gesture_for(label, rng):
         blend[3:5] = [0, 0]
     if label == core.SMILE:
         blend[5:9] = [850, 830, 400, 380]
+    if label == core.WINK:
+        blend[10] = 900                                           # one eye closed
+    if label == core.MOUTH:
+        blend[9] = 750                                            # jaw open
     return [core.clamp_feature(v + rng.gauss(0, 25)) for v in blend]
 
 
@@ -69,66 +88,92 @@ class OneEuroTest(unittest.TestCase):
 
 
 class GestureActionsTest(unittest.TestCase):
-    def run_frames(self, actions, label, frames, start_ms, probability=950):
+    def run_frames(self, actions, label, frames, start_ms, probability=950, face=True):
         out = []
         t = start_ms
         for _ in range(frames):
-            out += actions.update(label, probability, t)
+            out += actions.update(label, probability, t, face)
             t += FRAME_MS
         return out, t
 
-    def test_short_smile_does_not_click(self):
-        a = core.GestureActions()
-        out, t = self.run_frames(a, core.SMILE, 6, 0)       # ~200 ms, like a passing smile
-        out2, _ = self.run_frames(a, core.NEUTRAL, 10, t)
-        self.assertEqual(out + out2, [])
+    def smile_then_relax(self, a, frames, t):
+        out, t = self.run_frames(a, core.SMILE, frames, t)
+        out2, t = self.run_frames(a, core.NEUTRAL, 8, t)
+        return out + out2, t
 
-    def test_held_smile_clicks_once(self):
-        a = core.GestureActions()
-        out, _ = self.run_frames(a, core.SMILE, 40, 0)      # 1.3 s held
+    def test_short_smile_does_not_click(self):
+        out, _ = self.smile_then_relax(core.GestureActions(), 6, 0)  # ~200 ms, like a passing smile
+        self.assertEqual(out, [])
+
+    def test_held_then_relaxed_smile_clicks_once(self):
+        out, _ = self.smile_then_relax(core.GestureActions(), 18, 0)  # ~600 ms
         self.assertEqual(out, ['click'])
+
+    def test_long_smile_drags_and_next_smile_drops(self):
+        a = core.GestureActions()
+        out, t = self.smile_then_relax(a, 40, 0)                       # 1.3 s: grab, no click
+        self.assertEqual(out, ['drag_start'])
+        self.assertTrue(a.dragging)
+        out, t = self.smile_then_relax(a, 14, t)                       # next smile: drop
+        self.assertEqual(out, ['drag_end'])
+        self.assertFalse(a.dragging)
 
     def test_unsure_prediction_does_nothing(self):
         a = core.GestureActions()
-        out, _ = self.run_frames(a, core.SMILE, 40, 0, probability=600)
-        self.assertEqual(out, [])
+        out, t = self.run_frames(a, core.SMILE, 30, 0, probability=600)
+        out2, _ = self.run_frames(a, core.NEUTRAL, 8, t)
+        self.assertEqual(out + out2, [])
 
     def test_one_bad_frame_does_not_restart_the_hold(self):
         a = core.GestureActions()
         t, out = 0, []
-        for i in range(12):   # 400 ms of smile with one neutral frame in the middle
+        for i in range(14):  # ~460 ms of smile with one neutral frame in the middle
             out += a.update(core.NEUTRAL if i == 5 else core.SMILE, 950, t)
             t += FRAME_MS
-        self.assertEqual(out, ['click'])
+        out2, _ = self.run_frames(a, core.NEUTRAL, 8, t)
+        self.assertEqual(out + out2, ['click'])
 
-    def test_cooldown_and_release(self):
+    def test_losing_the_face_never_clicks(self):
         a = core.GestureActions()
-        out, t = self.run_frames(a, core.SMILE, 12, 0)
-        out2, t = self.run_frames(a, core.NEUTRAL, 6, t)    # 200 ms apart: inside the cooldown
-        out3, t = self.run_frames(a, core.SMILE, 12, t)
-        self.assertEqual(out + out2 + out3, ['click'])
-        out4, t = self.run_frames(a, core.NEUTRAL, 20, t)
-        out5, t = self.run_frames(a, core.SMILE, 12, t)
-        self.assertEqual(out4 + out5, ['click'])
+        out, t = self.run_frames(a, core.SMILE, 18, 0)
+        out2, _ = self.run_frames(a, None, 10, t, face=False)      # looked away mid-smile
+        self.assertEqual(out + out2, [])
 
-    def test_pause_blocks_clicks_until_resumed(self):
+    def test_two_deliberate_clicks_both_count(self):
+        a = core.GestureActions()
+        out, t = self.smile_then_relax(a, 14, 0)
+        out2, t = self.smile_then_relax(a, 14, t)
+        self.assertEqual(out + out2, ['click', 'click'])
+
+    def test_wink_right_clicks(self):
+        a = core.GestureActions()
+        out, t = self.run_frames(a, core.WINK, 25, 0)
+        out2, _ = self.run_frames(a, core.NEUTRAL, 5, t)
+        self.assertEqual(out + out2, ['right_click'])
+
+    def test_mouth_scrolls_while_open(self):
+        a = core.GestureActions()
+        out, t = self.run_frames(a, core.MOUTH, 30, 0)
+        self.assertEqual(out, ['scroll_start'])
+        self.assertTrue(a.scrolling)
+        out, _ = self.run_frames(a, core.NEUTRAL, 8, t)
+        self.assertEqual(out, ['scroll_end'])
+
+    def test_pause_blocks_everything_until_resumed(self):
         a = core.GestureActions()
         out, t = self.run_frames(a, core.BROWS, 40, 0)
         self.assertEqual(out, ['pause'])
-        self.assertTrue(a.paused)
-        out, t = self.run_frames(a, core.NEUTRAL, 5, t)
-        out2, t = self.run_frames(a, core.SMILE, 30, t)
+        out, t = self.smile_then_relax(a, 18, t)
+        out2, t = self.run_frames(a, core.WINK, 25, t)
         self.assertEqual(out + out2, [])
-        self.assertIsNone(a.holding())                       # no click ring while paused
         out, t = self.run_frames(a, core.BROWS, 40, t)
         self.assertEqual(out, ['resume'])
 
-    def test_no_face_resets(self):
+    def test_pause_releases_a_drag(self):
         a = core.GestureActions()
-        out, t = self.run_frames(a, core.SMILE, 8, 0)
-        out2, t = self.run_frames(a, None, 5, t)
-        out3, t = self.run_frames(a, core.SMILE, 8, t)
-        self.assertEqual(out + out2 + out3, [])
+        out, t = self.smile_then_relax(a, 40, 0)
+        out, t = self.run_frames(a, core.BROWS, 40, t)
+        self.assertEqual(out, ['drag_end', 'pause'])
 
 
 class FeaturesTest(unittest.TestCase):
@@ -196,7 +241,7 @@ class EndToEndTest(unittest.TestCase):
                 self.hub.request(f'ADD {session} {tx} {ty} ' + ' '.join(map(str, features)))
         self.hub.request(f'CLOSE {session}')
         session = self.hub.request('SESSION gest_blend')[0]
-        for label in range(3):
+        for label in range(len(core.GESTURES)):
             for _ in range(30):
                 self.hub.request(f'ADD {session} {label} ' + ' '.join(map(str, gesture_for(label, self.rng))))
         self.hub.request(f'CLOSE {session}')
@@ -225,16 +270,17 @@ class EndToEndTest(unittest.TestCase):
         target = (300, 700)
         expected = (0.3 * (WIDTH - 1), 0.7 * (HEIGHT - 1))
         t = self.frames(tracker, target, core.NEUTRAL, 45, 0)
-        self.assertEqual(tracker.status, 'tracking')
+        self.assertIn(tracker.status, ('tracking', 'fine'))
         error = math.hypot(mouse.position[0] - expected[0], mouse.position[1] - expected[1])
         print(f'\n  cursor after 1.5 s at a target: {error:.1f} px from it')
         self.assertLess(error, 25)
 
-        # Smile held while the head drifts 60 hub units (~86 px): one click, where the cursor was
-        # before the smile started, not where the head drifted to.
-        t = self.frames(tracker, target, core.SMILE, 30, t, drift=(60, 0))
+        # Smile held (and relaxed) while the head drifts 60 hub units (~86 px): one click, where the
+        # cursor was before the smile started, not where the head drifted to.
+        t = self.frames(tracker, target, core.SMILE, 24, t, drift=(60, 0))
+        t = self.frames(tracker, (target[0] + 60, target[1]), core.NEUTRAL, 8, t)
         self.assertEqual(len(mouse.clicks), 1)
-        click_error = math.hypot(mouse.clicks[0][0] - expected[0], mouse.clicks[0][1] - expected[1])
+        click_error = math.hypot(mouse.clicks[0][1] - expected[0], mouse.clicks[0][2] - expected[1])
         print(f'  click landed {click_error:.1f} px from the target (head drifted ~86 px while smiling)')
         self.assertLess(click_error, 25)
 
@@ -248,11 +294,12 @@ class EndToEndTest(unittest.TestCase):
         t = self.frames(tracker, target, core.BROWS, 45, t)
         self.assertEqual(tracker.status, 'paused')
         where = mouse.position
-        t = self.frames(tracker, (800, 200), core.SMILE, 30, t)
+        t = self.frames(tracker, (800, 200), core.SMILE, 20, t)
+        t = self.frames(tracker, (800, 200), core.NEUTRAL, 8, t)
         self.assertEqual(len(mouse.clicks), 1)
         self.assertEqual(mouse.position, where)
         t = self.frames(tracker, target, core.BROWS, 45, t)
-        self.assertEqual(tracker.status, 'tracking')
+        self.assertIn(tracker.status, ('tracking', 'fine'))
 
     def test_hands_on_mouse_wins(self):
         self.calibrate()
@@ -265,8 +312,80 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(mouse.position, (50, 50))
         self.assertEqual(mouse.clicks, [])
         t = self.frames(tracker, (500, 500), core.NEUTRAL, 30, t + core.HANDS_OFF_MS)
-        self.assertEqual(tracker.status, 'tracking')
+        self.assertIn(tracker.status, ('tracking', 'fine'))
         self.assertNotEqual(mouse.position, (50, 50))
+
+    def test_fine_mode_slows_small_movements(self):
+        self.calibrate()
+        mouse = FakeMouse()
+        tracker = core.Tracker(self.hub, mouse, WIDTH, HEIGHT)
+        t = self.frames(tracker, (500, 500), core.NEUTRAL, 45, 0)
+        self.assertEqual(tracker.status, 'fine')                    # settled: fine mode
+        before = mouse.position
+        t = self.frames(tracker, (500, 500), core.NEUTRAL, 30, t, drift=(40, 0))  # ~58 px of head
+        moved = mouse.position[0] - before[0]
+        print(f'\n  fine mode: head moved ~{0.04 * WIDTH:.0f} px, cursor {moved:.0f} px')
+        self.assertLess(moved, 0.04 * WIDTH * 0.6)
+        t = self.frames(tracker, (540, 500), core.NEUTRAL, 2, t)
+        t = self.frames(tracker, (540, 500), core.NEUTRAL, 20, t, drift=(300, 0))  # a big move
+        self.assertGreater(mouse.position[0], 0.75 * WIDTH)          # follows the head again
+
+    def test_drag_right_click_and_scroll(self):
+        self.calibrate()
+        mouse = FakeMouse()
+        tracker = core.Tracker(self.hub, mouse, WIDTH, HEIGHT)
+        t = self.frames(tracker, (200, 200), core.NEUTRAL, 30, 0)
+        t = self.frames(tracker, (200, 200), core.SMILE, 40, t)     # long smile: grab
+        t = self.frames(tracker, (200, 200), core.NEUTRAL, 8, t)
+        self.assertEqual([p[:2] for p in mouse.pressed], [('press', 'left')])
+        self.assertEqual(tracker.status, 'dragging')
+        t = self.frames(tracker, (200, 200), core.NEUTRAL, 30, t, drift=(500, 300))  # carry it
+        t = self.frames(tracker, (700, 500), core.NEUTRAL, 20, t)
+        t = self.frames(tracker, (700, 500), core.SMILE, 16, t)     # next smile: drop
+        t = self.frames(tracker, (700, 500), core.NEUTRAL, 8, t)
+        self.assertEqual([p[:2] for p in mouse.pressed], [('press', 'left'), ('release', 'left')])
+        start, end = mouse.pressed[0][2:], mouse.pressed[1][2:]
+        print(f'\n  drag from {start} to {end} (targets {round(0.2 * WIDTH)},{round(0.2 * HEIGHT)} '
+              f'-> {round(0.7 * WIDTH)},{round(0.5 * HEIGHT)})')
+        self.assertGreater(end[0] - start[0], 0.4 * WIDTH)
+
+        t = self.frames(tracker, (700, 500), core.WINK, 25, t)      # wink: right click
+        t = self.frames(tracker, (700, 500), core.NEUTRAL, 8, t)
+        self.assertEqual([c[0] for c in mouse.clicks], ['right'])
+
+        # Mouth open, then head up: scrolls up (positive), and the cursor doesn't move meanwhile.
+        t = self.frames(tracker, (700, 500), core.MOUTH, 15, t)
+        where = mouse.position
+        t = self.frames(tracker, (700, 380), core.MOUTH, 20, t)     # looking higher = pitch down
+        self.assertGreater(mouse.scrolled, 0)
+        self.assertEqual(mouse.position, where)
+        t = self.frames(tracker, (700, 500), core.NEUTRAL, 10, t)
+        self.assertIn(tracker.status, ('tracking', 'fine'))
+
+    def test_federated_mlp_pointer(self):
+        """The same calibration also trains the MLP in Raft rounds; the cursor can follow it."""
+        self.calibrate()
+        deadline = time.time() + 25
+        ready = False
+        while time.time() < deadline and not ready:
+            try:
+                self.hub.request('PREDICT_POINTER ' + ' '.join(map(str, pointer_for(500, 500, self.rng))))
+                ready = True
+            except core.HubError:
+                time.sleep(0.5)
+        self.assertTrue(ready, 'the simulated hubs never committed an MLP model')
+        raft = self.hub.request('RAFT')
+        print(f'\n  MLP ready after rounds; RAFT {" ".join(raft)}')
+        mouse = FakeMouse()
+        tracker = core.Tracker(self.hub, mouse, WIDTH, HEIGHT, pointer_model='mlp')
+        self.frames(tracker, (300, 700), core.NEUTRAL, 45, 0)
+        self.assertEqual(tracker.pointer_used, 'mlp')
+        error = math.hypot(mouse.position[0] - 0.3 * (WIDTH - 1), mouse.position[1] - 0.7 * (HEIGHT - 1))
+        print(f'  MLP cursor {error:.0f} px from the target')
+        self.assertLess(error, 150)
+        auto = core.Tracker(self.hub, FakeMouse(), WIDTH, HEIGHT, pointer_model='auto')
+        self.frames(auto, (300, 700), core.NEUTRAL, 5, 0)
+        self.assertEqual(auto.pointer_used, 'mlp')
 
     def test_new_user_uses_shared_calibration(self):
         """A second person on the same hub, no calibration of their own (shared weight 1)."""
@@ -275,7 +394,7 @@ class EndToEndTest(unittest.TestCase):
         mouse = FakeMouse()
         tracker = core.Tracker(self.hub, mouse, WIDTH, HEIGHT)
         self.frames(tracker, (700, 300), core.NEUTRAL, 45, 0)
-        self.assertEqual(tracker.status, 'tracking')
+        self.assertIn(tracker.status, ('tracking', 'fine'))
         self.hub.request('LAMBDA 0')     # only their own calibration: none
         tracker = core.Tracker(self.hub, FakeMouse(), WIDTH, HEIGHT)
         self.frames(tracker, (700, 300), core.NEUTRAL, 5, 0)
@@ -298,7 +417,6 @@ class EndToEndTest(unittest.TestCase):
 
 
 def time_ms():
-    import time
     return time.perf_counter() * 1000
 
 

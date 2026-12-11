@@ -18,6 +18,9 @@ static_assert(DEVICE_ID >= 0 && DEVICE_ID < meshstate::MAX_DEVICES, "BOARD_LETTE
 // Face mode: run the mesh side (radio, sync, flash saves) on core 0, so live predictions on
 // core 1 don't wait for it. false = everything in loop(), to measure the difference.
 constexpr bool SYNC_ON_CORE0 = true;
+// Face mode: boards that take part in the pointer model's training rounds (Raft + FedAvg).
+// Bit 0 = A. Every member must be within radio range of the others; a majority must be on.
+constexpr uint8_t RAFT_MEMBERS = 0b00000111;  // A, B, C
 constexpr uint32_t MESH_TASK_STACK = 8192;
 constexpr size_t SERIAL_TX_BUFFER = 4096;
 
