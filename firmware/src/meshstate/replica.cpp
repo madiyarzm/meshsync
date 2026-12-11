@@ -200,6 +200,14 @@ uint32_t Replica::user_epoch(uint16_t user) const {
     return i < 0 ? 0 : user_epochs_[i];
 }
 
+uint32_t Replica::epoch_sum() const {
+    uint32_t sum = 0;
+    for (int i = 0; i < user_count_; i++) {
+        sum += user_epochs_[i];
+    }
+    return sum;
+}
+
 bool Replica::is_dead(const SlotHeader& header) const {
     if (is_tombstoned(header.key.packed())) {
         return true;

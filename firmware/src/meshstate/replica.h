@@ -187,6 +187,7 @@ public:
     bool find_slot(uint32_t key, SlotHeader& out) const;
     bool is_tombstoned(uint32_t key) const;
     uint32_t user_epoch(uint16_t user) const;
+    uint32_t epoch_sum() const;  // sum of all deletion counters: goes up with every user deletion
     int tombstone_count() const { return tombstone_count_; }
     int user_count() const { return user_count_; }
     bool is_dead(const SlotHeader& header) const;

@@ -7,11 +7,13 @@
 //   .pio/build/native/program --seeds 500     automated test: convergence + no resurrection
 //   .pio/build/native/program --capacity 50   more people than MAX_SLOTS: refusals, no corruption
 //   .pio/build/native/program --hops 50       relays in a line: time per hop, broadcast savings
+//   .pio/build/native/program --raft 50       pointer model: Raft-coordinated FedAvg, partitions, deletion
 //   .pio/build/native/program --hub [hubs]    a hub for the desktop app (app/): the USB text protocol on
 //                                             stdin/stdout, hub A of a line of simulated hubs, real time
 //
 // Exit code 1 if any check fails.
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +22,7 @@
 
 #include "models.h"
 #include "replica.h"
+#include "rounds.h"
 #include "sync.h"
 
 using namespace meshstate;
@@ -69,7 +72,8 @@ class World {
 public:
     static constexpr uint32_t STEP_MS = 5;
 
-    bool reset(uint64_t seed, int num_hubs, const FaultConfig& faults);
+    // rounds = also run the pointer model's Raft/FedAvg engine on every hub (all are members).
+    bool reset(uint64_t seed, int num_hubs, const FaultConfig& faults, bool rounds = false);
 
     // Who can hear whom. set_groups: hubs hear their own group. set_line: only neighbors.
     void set_groups(const int group_of_hub[]);
@@ -107,6 +111,13 @@ public:
     const RadioStats& radio_stats() const { return radio_; }
     Replica& replica(int hub) { return replicas_[hub]; }
     const SyncEngine& engine(int hub) const { return engines_[hub]; }
+    RoundEngine& rounds(int hub) { return rounds_[hub]; }
+    SampleStore& samples(int hub) { return samples_[hub]; }
+    bool rounds_enabled() const { return rounds_enabled_; }
+    // Raft safety, checked from outside the hubs: two leaders in one term, or two hubs applying
+    // different entries at the same log index.
+    int raft_violations() const { return raft_violations_; }
+    uint32_t raft_applied_max() const { return applied_max_; }
     int num_hubs() const { return num_hubs_; }
     uint16_t users_created() const { return uint16_t(next_user_ - 1); }
 
@@ -160,6 +171,8 @@ private:
     static constexpr int MAX_IN_FLIGHT = 8192;
 
     static void send_from_hub(void* context, const uint8_t* data, size_t length);
+    static void on_round_commit(void* context, int device, uint32_t index, const LogEntry& entry);
+    static void on_round_leader(void* context, int device, uint32_t term);
     static void on_event(void* context, SyncEvent event, uint32_t id);
     void broadcast(int from, const uint8_t* data, size_t length);
     void queue_packet(int from, int to, const uint8_t* data, size_t length);
@@ -194,13 +207,31 @@ private:
     MemoryStore<MAX_SLOTS> stores_[MAX_DEVICES];
     Replica replicas_[MAX_DEVICES];
     SyncEngine engines_[MAX_DEVICES];
+
+    bool rounds_enabled_ = false;
+    RoundEngine rounds_[MAX_DEVICES];
+    MemorySampleStore<MAX_POINTER_SAMPLES> samples_[MAX_DEVICES];  // "flash": survives reboots
+    MemoryRoundStore<ROUND_STORE_BYTES> round_stores_[MAX_DEVICES];
+    static constexpr int MAX_CHECKED = 8192;
+    uint32_t applied_hash_[MAX_CHECKED] = {};  // 0 = nobody applied this index yet
+    int8_t leader_of_term_[MAX_CHECKED] = {};  // -1 = none yet
+    int raft_violations_ = 0;
+    uint32_t applied_max_ = 0;
+    void begin_rounds(int hub);
     HubContext contexts_[MAX_DEVICES];
     InFlight in_flight_[MAX_IN_FLIGHT];
 };
 
-bool World::reset(uint64_t seed, int num_hubs, const FaultConfig& faults) {
+bool World::reset(uint64_t seed, int num_hubs, const FaultConfig& faults, bool rounds) {
     if (num_hubs < 1 || num_hubs > MAX_DEVICES) {
         return false;
+    }
+    rounds_enabled_ = rounds;
+    raft_violations_ = 0;
+    applied_max_ = 0;
+    for (int i = 0; i < MAX_CHECKED; i++) {
+        applied_hash_[i] = 0;
+        leader_of_term_[i] = -1;
     }
     num_hubs_ = num_hubs;
     now_ms_ = 0;
@@ -225,9 +256,59 @@ bool World::reset(uint64_t seed, int num_hubs, const FaultConfig& faults) {
         contexts_[hub] = {this, hub};
         engines_[hub].begin(&replicas_[hub], SIM_APP, &World::send_from_hub, &World::on_event, &contexts_[hub],
                             now_ms_);
+        samples_[hub].wipe();
+        round_stores_[hub].wipe();
+        begin_rounds(hub);
     }
     heal();
     return true;
+}
+
+void World::begin_rounds(int hub) {
+    if (!rounds_enabled_) {
+        return;
+    }
+    uint8_t members = uint8_t((1u << num_hubs_) - 1u);
+    rounds_[hub].begin(uint8_t(hub), members, &replicas_[hub], &samples_[hub], &round_stores_[hub],
+                       &World::send_from_hub, &contexts_[hub], now_ms_);
+    rounds_[hub].set_observers(&World::on_round_commit, &World::on_round_leader, this);
+}
+
+void World::on_round_commit(void* context, int device, uint32_t index, const LogEntry& entry) {
+    (void)device;
+    World* world = static_cast<World*>(context);
+    if (index == 0 || index >= uint32_t(MAX_CHECKED)) {
+        return;  // a snapshot jump (its entries were checked when first applied), or beyond the table
+    }
+    uint8_t bytes[LOG_ENTRY_BYTES];
+    uint8_t* p = bytes;
+    write_u32(p, entry.term);
+    write_u8(p, entry.kind);
+    write_u32(p, entry.round);
+    write_u32(p, entry.base_crc);
+    write_u32(p, entry.model_crc);
+    write_u32(p, entry.samples);
+    write_u32(p, entry.epoch_sum);
+    uint32_t hash = crc32(bytes, sizeof(bytes)) | 1u;  // never 0
+    if (world->applied_hash_[index] == 0) {
+        world->applied_hash_[index] = hash;
+    } else if (world->applied_hash_[index] != hash) {
+        world->raft_violations_++;
+    }
+    if (index > world->applied_max_) {
+        world->applied_max_ = index;
+    }
+}
+
+void World::on_round_leader(void* context, int device, uint32_t term) {
+    World* world = static_cast<World*>(context);
+    if (term >= uint32_t(MAX_CHECKED)) {
+        return;
+    }
+    if (world->leader_of_term_[term] >= 0 && world->leader_of_term_[term] != device) {
+        world->raft_violations_++;
+    }
+    world->leader_of_term_[term] = int8_t(device);
 }
 
 void World::set_link(int a, int b, bool on) {
@@ -244,6 +325,7 @@ void World::reboot(int hub) {
     calibration_[hub].active = false;  // the open sessions were in RAM
     replicas_[hub].begin(uint8_t(hub), &stores_[hub]);
     engines_[hub].begin(&replicas_[hub], SIM_APP, &World::send_from_hub, &World::on_event, &contexts_[hub], now_ms_);
+    begin_rounds(hub);  // RAM state lost; term, vote, log, model and samples come back from "flash"
 }
 
 void World::on_event(void* context, SyncEvent event, uint32_t id) {
@@ -354,7 +436,13 @@ void World::deliver_due_packets() {
         if (observer_ != nullptr) {
             observer_(observer_context_, packet.from, packet.to, packet.data, packet.length);
         }
-        engines_[packet.to].on_packet(packet.data, packet.length, now_ms_);
+        if (is_round_packet(packet.data, packet.length)) {
+            if (rounds_enabled_) {
+                rounds_[packet.to].on_packet(packet.data, packet.length, now_ms_);
+            }
+        } else {
+            engines_[packet.to].on_packet(packet.data, packet.length, now_ms_);
+        }
     }
 }
 
@@ -371,6 +459,9 @@ void World::advance(uint32_t duration_ms) {
         }
         for (int hub = 0; hub < num_hubs_; hub++) {
             engines_[hub].tick(now_ms_);
+            if (rounds_enabled_) {
+                rounds_[hub].tick(now_ms_);
+            }
         }
     }
 }
@@ -795,6 +886,284 @@ BroadcastResult run_broadcast(World& world, int num_hubs) {
     return result;
 }
 
+// ======================================================================================
+// Pointer model: Raft-coordinated FedAvg (rounds.h)
+// ======================================================================================
+
+// A synthetic person: how their head and eyes move when they point at screen position (u, v).
+// The curve (tanh) means the screen position is a non-linear function of the face numbers, so a
+// linear model has something to miss. A stand-in for real people, not a model of them.
+struct Person {
+    double scale;
+    double yaw_offset;
+    double pitch_offset;
+    double nose_x;
+    double nose_y;
+    double iris_gain;
+    double size;
+};
+
+static double gaussian(Random& random) {
+    double u1 = (random.next() + 1.0) / 4294967297.0;
+    double u2 = (random.next() + 1.0) / 4294967297.0;
+    return std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2);
+}
+
+static Person make_person(Random& random) {
+    Person p;
+    p.scale = 0.8 + 0.4 * (random.below(1001) / 1000.0);
+    p.yaw_offset = 0.06 * gaussian(random);
+    p.pitch_offset = 0.05 * gaussian(random);
+    p.nose_x = 60 * gaussian(random);
+    p.nose_y = 60 * gaussian(random);
+    p.iris_gain = 0.7 + 0.6 * (random.below(1001) / 1000.0);
+    p.size = 80 * gaussian(random);
+    return p;
+}
+
+static void person_features(const Person& p, double u, double v, Random& random, int32_t out[FACE_FEATURES]) {
+    double yaw = p.scale * 0.35 * std::tanh(2.2 * (u - 0.5)) + p.yaw_offset;  // radians
+    double pitch = p.scale * 0.28 * std::tanh(2.0 * (v - 0.5)) + p.pitch_offset;
+    double raw[FACE_FEATURES] = {
+        yaw * 1000 + 8 * gaussian(random),
+        pitch * 1000 + 8 * gaussian(random),
+        15 * gaussian(random),
+        -0.9 * yaw * 1000 + p.nose_x + 10 * gaussian(random),
+        0.8 * pitch * 1000 + p.nose_y + 10 * gaussian(random),
+        p.iris_gain * (u - 0.5) * 300 + 20 * gaussian(random),
+        -300 + p.iris_gain * (v - 0.5) * 200 + 20 * gaussian(random),
+        p.iris_gain * (u - 0.5) * 300 + 20 * gaussian(random),
+        -300 + p.iris_gain * (v - 0.5) * 200 + 20 * gaussian(random),
+        560 + p.size + 5 * gaussian(random),
+        (u - 0.5) * 400 + 40 * gaussian(random),
+        (v - 0.5) * 300 + 40 * gaussian(random),
+    };
+    for (int f = 0; f < FACE_FEATURES; f++) {
+        double value = raw[f] > MAX_FEATURE_VALUE ? MAX_FEATURE_VALUE : (raw[f] < -MAX_FEATURE_VALUE ? -MAX_FEATURE_VALUE : raw[f]);
+        out[f] = int32_t(std::lround(value));
+    }
+}
+
+struct RaftResult {
+    int violations;          // two leaders in a term, or different entries at one index
+    bool first_model;        // every hub got a model after the first calibrations
+    uint32_t first_model_ms;
+    bool minority_stalled;   // the 2-hub side of a 3/2 split committed nothing new
+    bool majority_progressed;
+    bool converged;          // after healing: every hub holds the same model
+    bool deletion_done;      // deleted person's samples gone everywhere, model retrained without them
+    uint32_t retrain_ms;     // deletion -> every hub has a model trained after it
+    uint32_t rounds;
+    uint32_t elections;
+    uint32_t round_packets;
+    uint32_t seconds;
+    double rmse_fedavg;      // on held-out points of the remaining people, x1000 of the screen
+    double rmse_central;     // same network trained on all samples in one place
+    double rmse_ridge;       // the CRDT's exact ridge model on the same samples
+};
+
+static bool all_have_model(World& world, int hubs, uint32_t min_epoch_sum) {
+    uint32_t crc = world.rounds(0).status(world.now_ms()).state.model_crc;
+    for (int hub = 0; hub < hubs; hub++) {
+        RoundStatus s = world.rounds(hub).status(world.now_ms());
+        if (!s.model_ready || s.state.model_crc != crc || world.rounds(hub).model().epoch_sum < min_epoch_sum) {
+            return false;
+        }
+    }
+    return crc != 0;
+}
+
+static void add_person_samples(World& world, int hub, uint16_t user, const Person& person, int count) {
+    int32_t features[FACE_FEATURES];
+    for (int i = 0; i < count; i++) {
+        int32_t tx = int32_t(world.random().below(1001));
+        int32_t ty = int32_t(world.random().below(1001));
+        person_features(person, tx / 1000.0, ty / 1000.0, world.random(), features);
+        world.rounds(hub).add_sample(user, features, tx, ty);
+    }
+}
+
+RaftResult run_raft(World& world, uint64_t seed, const FaultConfig& faults, bool verbose) {
+    constexpr int HUBS = 5;
+    RaftResult result = {};
+    world.reset(seed, HUBS, faults, true);
+    Person people[HUBS];
+    for (int hub = 0; hub < HUBS; hub++) {
+        people[hub] = make_person(world.random());
+    }
+    world.advance(5000);  // a leader gets elected
+
+    // 1. Everyone calibrates at their own hub; samples stay there.
+    for (int hub = 0; hub < HUBS; hub++) {
+        add_person_samples(world, hub, uint16_t(hub + 1), people[hub], 120);
+    }
+    uint32_t start = world.now_ms();
+    while (world.now_ms() - start < 60000 && !all_have_model(world, HUBS, 0)) {
+        world.advance(100);
+    }
+    result.first_model = all_have_model(world, HUBS, 0);
+    result.first_model_ms = world.now_ms() - start;
+    world.advance(20000);
+    if (verbose) {
+        RoundStatus s = world.rounds(0).status(world.now_ms());
+        std::printf("t=%5.1fs  every hub has model of round %u after %.1f s; leader %c, term %u\n",
+                    world.now_ms() / 1000.0, unsigned(s.state.model_round), result.first_model_ms / 1000.0,
+                    s.leader >= 0 ? 'A' + s.leader : '?', unsigned(s.term));
+    }
+
+    // 2. Split 3/2. Both sides get new samples; only the majority can finish rounds.
+    const int groups[HUBS] = {0, 0, 0, 1, 1};
+    world.set_groups(groups);
+    uint32_t applied_at_split = world.raft_applied_max();
+    uint32_t minority_round = world.rounds(3).status(world.now_ms()).state.model_round;
+    uint32_t majority_round = world.rounds(0).status(world.now_ms()).state.model_round;
+    add_person_samples(world, 0, 1, people[0], 40);
+    add_person_samples(world, 3, 4, people[3], 40);
+    add_person_samples(world, 4, 5, people[4], 40);
+    world.advance(20000);
+    // At most a round that a majority had already accepted before the split may still finish.
+    (void)applied_at_split;
+    bool stalled = true;
+    for (int hub = 3; hub < HUBS; hub++) {
+        RoundStatus s = world.rounds(hub).status(world.now_ms());
+        if (s.state.model_round > minority_round + 1) {
+            stalled = false;
+        }
+    }
+    result.minority_stalled = stalled;
+    result.majority_progressed = world.rounds(0).status(world.now_ms()).state.model_round > majority_round;
+    if (verbose) {
+        std::printf("t=%5.1fs  split {A,B,C} | {D,E} for 20 s: majority went from round %u to %u; minority %s at %u\n",
+                    world.now_ms() / 1000.0, unsigned(majority_round),
+                    unsigned(world.rounds(0).status(world.now_ms()).state.model_round),
+                    stalled ? "stayed" : "MOVED", unsigned(minority_round));
+    }
+
+    // 3. Heal, and power-cycle one hub on the way.
+    world.heal();
+    world.advance(5000);
+    int rebooted = int(world.random().below(HUBS));
+    world.reboot(rebooted);
+    uint32_t healed = world.now_ms();
+    while (world.now_ms() - healed < 30000 && !all_have_model(world, HUBS, 0)) {
+        world.advance(100);  // rounds may still be running: agree within 30 s
+    }
+    result.converged = all_have_model(world, HUBS, 0);
+    if (verbose) {
+        std::printf("t=%5.1fs  healed, hub %c rebooted: %s\n", world.now_ms() / 1000.0, 'A' + rebooted,
+                    result.converged ? "every hub holds the same model" : "NOT converged");
+    }
+
+    // 4. Delete person C at hub E. The model must be retrained without C's samples.
+    world.delete_user(4, 3);
+    uint32_t deleted_at = world.now_ms();
+    uint32_t epochs = world.replica(4).epoch_sum();
+    while (world.now_ms() - deleted_at < 90000 && !all_have_model(world, HUBS, epochs)) {
+        world.advance(100);
+    }
+    result.retrain_ms = world.now_ms() - deleted_at;
+    bool retrained = all_have_model(world, HUBS, epochs);
+    bool samples_gone = true;  // no hub may still hold a sample of person C (user 3)
+    for (int hub = 0; hub < HUBS; hub++) {
+        PointerSample sample;
+        for (int i = 0; i < world.samples(hub).count(); i++) {
+            if (world.samples(hub).read(i, sample) && sample.user == 3) {
+                samples_gone = false;
+            }
+        }
+    }
+    result.deletion_done = retrained && samples_gone;
+    if (verbose) {
+        std::printf("t=%5.1fs  person C deleted at hub E: hub C kept %d of their samples; every hub retrained "
+                    "without them: %s (%.1f s)\n",
+                    world.now_ms() / 1000.0, world.rounds(2).status(world.now_ms()).own_samples,
+                    retrained ? "yes" : "NO", result.retrain_ms / 1000.0);
+    }
+    world.advance(20000);  // let the rounds after the reset finish
+
+    // 5. Accuracy on held-out points of the remaining people.
+    const ModelBlob& model = world.rounds(0).model();
+    Mlp central;
+    central.init(MLP_INIT_SEED);
+    GazeTotals totals = {};
+    // Pool exactly the samples the hubs hold (the experiment may look; the hubs never share them).
+    static PointerSample pooled[MAX_POINTER_SAMPLES * HUBS];
+    int pooled_count = 0;
+    for (int hub = 0; hub < HUBS; hub++) {
+        for (int i = 0; i < world.samples(hub).count(); i++) {
+            world.samples(hub).read(i, pooled[pooled_count++]);
+        }
+    }
+    GazePayload one;
+    for (int i = 0; i < pooled_count; i++) {
+        int32_t features[FACE_FEATURES];
+        for (int f = 0; f < FACE_FEATURES; f++) {
+            features[f] = pooled[i].features[f];
+        }
+        gaze_sample(one, features, pooled[i].target_x, pooled[i].target_y);
+        accumulate(totals.values, one.values, GazePayload::VALUES, +1);
+    }
+    for (int epoch = 0; epoch < 60; epoch++) {
+        for (int i = 0; i < pooled_count; i++) {
+            const PointerSample& sample = pooled[(i * 7919 + epoch * 31) % pooled_count];
+            int32_t features[FACE_FEATURES];
+            for (int f = 0; f < FACE_FEATURES; f++) {
+                features[f] = sample.features[f];
+            }
+            central.train(features, sample.target_x, sample.target_y, MLP_LEARNING_RATE);
+        }
+    }
+    GazeModel ridge = {};
+    ridge.fit(totals, totals, 1.0, GAZE_RIDGE_ALPHA);
+    double error_fedavg = 0, error_central = 0, error_ridge = 0;
+    int tests = 0;
+    Random test_random;
+    test_random.seed(seed + 777);
+    for (int hub = 0; hub < HUBS; hub++) {
+        if (hub == 2) {
+            continue;
+        }
+        for (int gy = 0; gy < 7; gy++) {
+            for (int gx = 0; gx < 7; gx++) {
+                double u = 0.05 + 0.15 * gx;
+                double v = 0.05 + 0.15 * gy;
+                int32_t features[FACE_FEATURES];
+                person_features(people[hub], u, v, test_random, features);
+                float fx = 0, fy = 0;
+                model.mlp.predict(features, fx, fy);
+                error_fedavg += (fx - u) * (fx - u) + (fy - v) * (fy - v);
+                central.predict(features, fx, fy);
+                error_central += (fx - u) * (fx - u) + (fy - v) * (fy - v);
+                double rx = 0, ry = 0;
+                ridge.predict(features, rx, ry);
+                error_ridge += (rx - u) * (rx - u) + (ry - v) * (ry - v);
+                tests++;
+            }
+        }
+    }
+    result.rmse_fedavg = std::sqrt(error_fedavg / (2.0 * tests)) * 1000;
+    result.rmse_central = std::sqrt(error_central / (2.0 * tests)) * 1000;
+    result.rmse_ridge = std::sqrt(error_ridge / (2.0 * tests)) * 1000;
+    for (int hub = 0; hub < HUBS; hub++) {
+        result.rounds = world.rounds(hub).stats().rounds_committed > result.rounds ? world.rounds(hub).stats().rounds_committed
+                                                                                  : result.rounds;
+        result.elections += world.rounds(hub).stats().elections;
+        result.round_packets += world.rounds(hub).stats().packets_sent;
+    }
+    result.seconds = world.now_ms() / 1000;
+    result.violations = world.raft_violations();
+    if (verbose) {
+        std::printf("t=%5.1fs  held-out error (x1000 of the screen): FedAvg MLP %.0f, same MLP trained centrally %.0f, "
+                    "ridge %.0f\n",
+                    world.now_ms() / 1000.0, result.rmse_fedavg, result.rmse_central, result.rmse_ridge);
+        std::printf("          %u rounds committed, %u elections, %u round packets (%.1f per hub per second), "
+                    "Raft safety violations: %d\n",
+                    unsigned(result.rounds), unsigned(result.elections), unsigned(result.round_packets),
+                    result.round_packets / double(HUBS) / (world.now_ms() / 1000.0), result.violations);
+    }
+    return result;
+}
+
 }  // namespace sim
 
 // Not built into the unit tests or the playground, which have their own entry points.
@@ -1039,6 +1408,57 @@ static int run_hub(int num_hubs) {
     }
 }
 
+// --raft N: the pointer model's consensus rounds over the same faulty radio, N seeds.
+static int run_raft_seeds(int seeds) {
+    int checks[7] = {};
+    double first = 0, retrain = 0, fedavg = 0, central = 0, ridge = 0, rounds = 0, elections = 0, packets = 0;
+    uint32_t retrain_max = 0;
+    for (int seed = 1; seed <= seeds; seed++) {
+        sim::RaftResult r = sim::run_raft(world, uint64_t(seed), FAULTS, seeds == 1);
+        checks[0] += r.violations == 0;
+        checks[1] += r.first_model;
+        checks[2] += r.minority_stalled;
+        checks[3] += r.majority_progressed;
+        checks[4] += r.converged;
+        checks[5] += r.deletion_done;
+        first += r.first_model_ms / 1000.0;
+        retrain += r.retrain_ms / 1000.0;
+        retrain_max = r.retrain_ms > retrain_max ? r.retrain_ms : retrain_max;
+        fedavg += r.rmse_fedavg;
+        central += r.rmse_central;
+        ridge += r.rmse_ridge;
+        rounds += r.rounds;
+        elections += r.elections;
+        packets += r.round_packets / 5.0 / r.seconds;
+        if (seeds > 1 && (r.violations || !r.first_model || !r.minority_stalled || !r.majority_progressed ||
+                          !r.converged || !r.deletion_done)) {
+            std::printf("seed %d: violations %d first %d stalled %d progressed %d converged %d deletion %d\n", seed,
+                        r.violations, r.first_model, r.minority_stalled, r.majority_progressed, r.converged,
+                        r.deletion_done);
+        }
+    }
+    std::printf("\nPointer model, Raft + FedAvg, 5 hubs, faults: drop %.0f%%, duplicate %.0f%%, corrupt %.0f%%, "
+                "delay %u-%u ms\n",
+                FAULTS.drop_rate * 100, FAULTS.duplicate_rate * 100, FAULTS.corrupt_rate * 100,
+                unsigned(FAULTS.min_delay_ms), unsigned(FAULTS.max_delay_ms));
+    std::printf("  no Raft safety violation:        %d/%d (one leader per term, same entry at every index)\n", checks[0], seeds);
+    std::printf("  every hub got a model:           %d/%d (average %.1f s after calibrating)\n", checks[1], seeds, first / seeds);
+    std::printf("  minority (2 of 5) stalled:       %d/%d\n", checks[2], seeds);
+    std::printf("  majority (3 of 5) kept going:    %d/%d\n", checks[3], seeds);
+    std::printf("  same model everywhere after heal: %d/%d (within 30 s; one hub rebooted)\n", checks[4], seeds);
+    std::printf("  deletion retrained everywhere:   %d/%d (average %.1f s, slowest %.1f s; samples gone)\n", checks[5],
+                seeds, retrain / seeds, retrain_max / 1000.0);
+    std::printf("  held-out error, x1000 of screen: FedAvg MLP %.0f | central MLP %.0f | ridge (CRDT) %.0f\n",
+                fedavg / seeds, central / seeds, ridge / seeds);
+    std::printf("  per run: %.0f rounds, %.1f elections, %.1f round packets per hub per second\n", rounds / seeds,
+                elections / seeds, packets / seeds);
+    bool ok = true;
+    for (int i = 0; i < 6; i++) {
+        ok = ok && checks[i] == seeds;
+    }
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--hub") == 0) {
         int hubs = argc >= 3 ? std::atoi(argv[2]) : 3;
@@ -1056,6 +1476,9 @@ int main(int argc, char** argv) {
     }
     if (argc == 3 && std::strcmp(argv[1], "--hops") == 0) {
         return run_hops_seeds(std::atoi(argv[2]));
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--raft") == 0) {
+        return run_raft_seeds(argc >= 3 ? std::atoi(argv[2]) : 1);
     }
     uint64_t seed = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 1;
     int num_hubs = argc > 2 ? std::atoi(argv[2]) : 6;
