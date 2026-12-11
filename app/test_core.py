@@ -7,11 +7,13 @@ same FaceApp code as a board.
 import math
 import os
 import random
+import statistics
 import time
 import unittest
 from types import SimpleNamespace
 
 import core
+import fitts
 
 SIM_PROGRAM = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.pio', 'build', 'native', 'program')
 FRAME_MS = 33
@@ -209,6 +211,43 @@ class FeaturesTest(unittest.TestCase):
         self.assertEqual(names['irisYRight'], 0)
         self.assertEqual(names['yaw'], 0)
         self.assertIsNone(core.pointer_features(points[:468], 640, 480, identity, {}))  # no iris points
+
+
+class FittsTest(unittest.TestCase):
+    def test_order_crosses_the_ring_and_visits_every_circle(self):
+        order = fitts.circle_order(13)
+        self.assertEqual(len(order), 14)
+        self.assertEqual(sorted(set(order)), list(range(13)))
+        self.assertEqual(order[1], 7)
+
+    def test_throughput_from_known_spread(self):
+        rng = random.Random(5)
+        positions = fitts.ring_positions(700, 450, 500)
+        order = fitts.circle_order()
+        sigma, movement_ms = 10.0, 800
+        rows, previous = [], None
+        for block in range(20):  # many blocks: the spread estimate gets close to sigma
+            for trial, index in enumerate(order):
+                tx, ty = positions[index]
+                fx, fy = previous if previous else (tx, ty)
+                length = math.hypot(tx - fx, ty - fy) or 1
+                along = rng.gauss(0, sigma)
+                cx, cy = tx + along * (tx - fx) / length, ty + along * (ty - fy) / length
+                rows.append({'label': 'synthetic', 'block': block, 'distance': 500, 'width': 40, 'trial': trial,
+                             'movement_ms': movement_ms, 'click_x': cx, 'click_y': cy, 'from_x': fx, 'from_y': fy,
+                             'target_x': tx, 'target_y': ty, 'hit': int(abs(along) <= 20)})
+                previous = (cx, cy)
+            previous = None
+        blocks = fitts.analyze_rows(rows)['synthetic']
+        we = statistics.mean(b['we'] for b in blocks)
+        de = statistics.mean(b['de'] for b in blocks)
+        tp = statistics.mean(b['tp'] for b in blocks)
+        print(f'\n  Fitts check: We {we:.1f} (expect ~{4.133 * sigma:.1f}), De {de:.0f} (ring chord ~496), '
+              f'TP {tp:.2f} bit/s')
+        self.assertAlmostEqual(we, 4.133 * sigma, delta=4.133 * sigma * 0.15)
+        expected_tp = math.log2(de / we + 1) / 0.8
+        self.assertAlmostEqual(tp, expected_tp, delta=0.1)
+        self.assertTrue(all(b['mt_ms'] == movement_ms for b in blocks))
 
 
 class UserIdTest(unittest.TestCase):
