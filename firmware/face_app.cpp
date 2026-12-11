@@ -338,14 +338,16 @@ void FaceApp::cmd_counts(uint16_t id, char** args, int count) {
     }
     const GestureTotals& all = replica_->gesture_totals(type, false);
     const GestureTotals& own = replica_->gesture_totals(type, true);
-    long mine[GESTURE_CLASSES];
-    long others[GESTURE_CLASSES];
-    for (int c = 0; c < GESTURE_CLASSES; c++) {
-        mine[c] = long(own.count(c));
-        others[c] = long(all.count(c) - own.count(c));
+    // "<own per class> <others per class>"
+    char numbers[GESTURE_CLASSES * 2 * 12];
+    size_t used = 0;
+    for (int part = 0; part < 2; part++) {
+        for (int c = 0; c < GESTURE_CLASSES; c++) {
+            long value = part == 0 ? long(own.count(c)) : long(all.count(c) - own.count(c));
+            used += size_t(std::snprintf(numbers + used, sizeof(numbers) - used, " %ld", value));
+        }
     }
-    reply(id, "COUNTS %s %ld %ld %ld %ld %ld %ld", TYPE_NAMES[model_index(type)], mine[0], mine[1], mine[2], others[0],
-          others[1], others[2]);
+    reply(id, "COUNTS %s%s", TYPE_NAMES[model_index(type)], numbers);
 }
 
 void FaceApp::cmd_user(uint16_t id, char** args, int count) {
@@ -532,17 +534,23 @@ void FaceApp::cmd_predict(uint16_t id, char** args, int count, uint32_t now_ms) 
         probability[c] = model.has_class[c] ? std::exp(scores[c] - scores[best]) : 0.0;
         total += probability[c];
     }
-    long p[GESTURE_CLASSES];
+    char numbers[GESTURE_CLASSES * 8];
+    size_t used = 0;
+    long best_p = 0;
     for (int c = 0; c < GESTURE_CLASSES; c++) {
-        p[c] = std::lround(1000.0 * probability[c] / total);
+        long p = std::lround(1000.0 * probability[c] / total);
+        used += size_t(std::snprintf(numbers + used, sizeof(numbers) - used, " %ld", p));
+        if (c == best) {
+            best_p = p;
+        }
     }
     // LED: flash once when a (confident) non-neutral gesture starts.
-    if (best != last_label_ && best != 0 && p[best] >= 800) {
+    if (best != last_label_ && best != 0 && best_p >= 800) {
         led_until_ms_ = now_ms + 150;
     }
     last_label_ = best;
-    reply(id, "PREDICT %s %d %ld %ld %ld %.0f %.0f", TYPE_NAMES[model_index(type)], best, p[0], p[1], p[2],
-          model.own_samples, model.other_samples);
+    reply(id, "PREDICT %s %d%s %.0f %.0f", TYPE_NAMES[model_index(type)], best, numbers, model.own_samples,
+          model.other_samples);
 }
 
 void FaceApp::cmd_lambda(uint16_t id, char** args, int count) {

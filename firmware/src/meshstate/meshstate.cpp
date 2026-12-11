@@ -29,8 +29,8 @@ bool payload_type_known(uint8_t type) {
 uint8_t schema_for(PayloadType type) {
     switch (type) {
         case PayloadType::Digits: return 1;
-        case PayloadType::GestureBlend: return 1;
-        case PayloadType::GestureLandmark: return 1;
+        case PayloadType::GestureBlend: return 2;     // 2: five gesture classes (was three)
+        case PayloadType::GestureLandmark: return 2;
         case PayloadType::Gaze: return 1;
     }
     return 0;

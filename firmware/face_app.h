@@ -11,14 +11,15 @@
 //   <id> USER <user>                       -> <id> OK USER <user> <deletion counter>
 //   <id> NEW_USER                          -> <id> OK NEW_USER <user>   a fresh person number, made active:
 //     (device+1)*1000 + n, shown as "A3". The letter keeps numbers unique without asking other hubs.
-//   <id> COUNTS gest_blend|gest_lmk        -> <id> OK COUNTS <type> <own0> <own1> <own2> <others0> <others1> <others2>
+//   <id> COUNTS gest_blend|gest_lmk        -> <id> OK COUNTS <type> <own0>..<own4> <others0>..<others4>
 //     (HELLO and USER close and save the sessions opened before, so a page that went away
 //      without closing can't use up the hub's open sessions)
 //   <id> SESSION gest_blend|gest_lmk|gaze  -> <id> OK SESSION <session>
-//   <id> ADD <session> <label> f1..f12     -> <id> OK ADD <version>          (gesture, label 0-2)
+//   <id> ADD <session> <label> f1..f12     -> <id> OK ADD <version>          (gesture, label 0-4)
 //   <id> ADD <session> <tx> <ty> f1..f12   -> <id> OK ADD <version>          (gaze, targets 0-1000)
 //   <id> CLOSE <session>                   -> <id> OK CLOSE <version>
-//   <id> PREDICT gest_blend|gest_lmk f1..f12 -> <id> OK PREDICT <type> <label> <p0> <p1> <p2> <own> <others>
+//   <id> PREDICT gest_blend|gest_lmk f1..f12 -> <id> OK PREDICT <type> <label> <p0>..<p4> <own> <others>
+//     gestures: 0 neutral, 1 brows raised, 2 smile, 3 wink, 4 mouth open; p = probability x1000
 //   <id> PREDICT gaze f1..f12              -> <id> OK PREDICT gaze <x> <y> <cell> <own> <others>
 //   <id> LAMBDA <lambda x1000>             -> <id> OK LAMBDA <lambda x1000>
 //   <id> DELETE_USER <user>                -> <id> OK DELETE_USER <slots removed> <deletion counter>
@@ -45,7 +46,7 @@
 #include "src/meshstate/replica.h"
 #include "src/meshstate/sync.h"
 
-constexpr int FACE_PROTOCOL = 1;
+constexpr int FACE_PROTOCOL = 2;  // 2: five gestures, pointer model rounds
 constexpr size_t FACE_MAX_LINE = 255;    // longest request line
 constexpr size_t FACE_MAX_OUTPUT = 320;  // longest line the hub writes
 constexpr uint32_t FACE_REPORT_MS = 1000;

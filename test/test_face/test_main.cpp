@@ -46,16 +46,13 @@ void setUp() {
 }
 void tearDown() {}
 
-// Three well-separated gestures: feature 0 is high for class 1, feature 5 for class 2.
+// Well-separated gestures: class c > 0 has feature (c - 1) * 3 high.
 static void gesture_line(char* out, size_t size, const char* prefix, int label, int jitter) {
     int written = std::snprintf(out, size, "%s", prefix);
     for (int f = 0; f < FACE_FEATURES; f++) {
         int value = 100 + jitter;
-        if (label == 1 && f == 0) {
-            value = 800 + jitter;
-        }
-        if (label == 2 && f == 5) {
-            value = 700 - jitter;
+        if (label > 0 && f == (label - 1) * 3) {
+            value = 800 - jitter;
         }
         written += std::snprintf(out + written, size - size_t(written), " %d", value);
     }
@@ -98,7 +95,7 @@ static void copy_all_slots(int from, int to) {
 }
 
 void test_hello_and_bad_lines() {
-    TEST_ASSERT_EQUAL_STRING("5 OK HELLO A 1 64", send(0, "5 HELLO 1"));
+    TEST_ASSERT_EQUAL_STRING("5 OK HELLO A 2 64", send(0, "5 HELLO 1"));
     TEST_ASSERT_EQUAL_STRING("0 ERR BAD_LINE", send(0, "HELLO"));             // no id
     TEST_ASSERT_EQUAL_STRING("0 ERR BAD_LINE", send(0, "70000 HELLO"));       // id out of range
     TEST_ASSERT_EQUAL_STRING("7 ERR UNKNOWN_COMMAND", send(0, "7 FLY"));
@@ -108,7 +105,7 @@ void test_hello_and_bad_lines() {
     TEST_ASSERT_EQUAL_STRING("11 ERR UNKNOWN_SESSION", send(0, "11 ADD 99 0 1 2 3 4 5 6 7 8 9 10 11 12"));
     TEST_ASSERT_EQUAL_STRING("12 OK SESSION 1", send(0, "12 SESSION gest_blend"));
     TEST_ASSERT_EQUAL_STRING("13 ERR BAD_LINE", send(0, "13 ADD 1 0 1 2 3"));              // too few features
-    TEST_ASSERT_EQUAL_STRING("14 ERR BAD_LINE", send(0, "14 ADD 1 3 1 2 3 4 5 6 7 8 9 10 11 12"));  // label 3
+    TEST_ASSERT_EQUAL_STRING("14 ERR BAD_LINE", send(0, "14 ADD 1 5 1 2 3 4 5 6 7 8 9 10 11 12"));  // label 5
     TEST_ASSERT_EQUAL_STRING("15 ERR BAD_FEATURES", send(0, "15 ADD 1 0 1 2 3 4 5 6 7 8 9 10 11 2001"));
     TEST_ASSERT_EQUAL_STRING("16 ERR BAD_FEATURES", send(0, "16 ADD 1 0 1 2 3 4 5 6 7 8 9 10 11 1x"));
     TEST_ASSERT_EQUAL_STRING("17 ERR BAD_LINE", send(0, "17 ADD 1 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18"));
@@ -129,13 +126,13 @@ void test_calibrate_and_predict() {
     }
     char line[FACE_MAX_LINE + 1];
     gesture_line(line, sizeof(line), "4 PREDICT gest_blend", 1, 13);
-    int label = 0, p0 = 0, p1 = 0, p2 = 0, own = 0, others = 0;
-    TEST_ASSERT_EQUAL(6, std::sscanf(send(0, line), "4 OK PREDICT gest_blend %d %d %d %d %d %d", &label, &p0, &p1,
-                                     &p2, &own, &others));
+    int label = 0, p0 = 0, p1 = 0, p2 = 0, p3 = 0, p4 = 0, own = 0, others = 0;
+    TEST_ASSERT_EQUAL(8, std::sscanf(send(0, line), "4 OK PREDICT gest_blend %d %d %d %d %d %d %d %d", &label, &p0,
+                                     &p1, &p2, &p3, &p4, &own, &others));
     TEST_ASSERT_EQUAL(1, label);
     TEST_ASSERT_TRUE(p1 > 900);
-    TEST_ASSERT_INT_WITHIN(1, 1000, p0 + p1 + p2);  // rounding
-    TEST_ASSERT_EQUAL(135, own);
+    TEST_ASSERT_INT_WITHIN(2, 1000, p0 + p1 + p2 + p3 + p4);  // rounding
+    TEST_ASSERT_EQUAL(45 * GESTURE_CLASSES, own);
     TEST_ASSERT_EQUAL(0, others);
     TEST_ASSERT_TRUE(apps[0].led_on(1000));  // a confident gesture started: LED flash
 }
@@ -206,7 +203,7 @@ void test_slots_and_status() {
     replicas[0].flush();
     send(0, "2 SLOTS");
     TEST_ASSERT_EQUAL(2, output_count);
-    TEST_ASSERT_EQUAL_STRING("2 SLOT 00020001 A gest_blend 1 7 15", output[0]);
+    TEST_ASSERT_EQUAL_STRING("2 SLOT 00020001 A gest_blend 1 7 25", output[0]);
     TEST_ASSERT_EQUAL_STRING("2 OK SLOTS 1", output[1]);
     TEST_ASSERT_EQUAL(0, std::strncmp(send(0, "3 STATUS"), "3 OK STATUS letter=A user=7 epoch=0 lambda=1000 slots=1", 55));
 }
@@ -215,9 +212,9 @@ void test_slots_and_status() {
 void test_new_user_numbers() {
     TEST_ASSERT_EQUAL_STRING("1 OK NEW_USER 1001", send(0, "1 NEW_USER"));
     calibrate(0, 5);
-    TEST_ASSERT_EQUAL_STRING("2 OK COUNTS gest_blend 5 5 5 0 0 0", send(0, "2 COUNTS gest_blend"));
+    TEST_ASSERT_EQUAL_STRING("2 OK COUNTS gest_blend 5 5 5 5 5 0 0 0 0 0", send(0, "2 COUNTS gest_blend"));
     TEST_ASSERT_EQUAL_STRING("3 OK NEW_USER 1002", send(0, "3 NEW_USER"));  // 1001 has data now
-    TEST_ASSERT_EQUAL_STRING("4 OK COUNTS gest_blend 0 0 0 5 5 5", send(0, "4 COUNTS gest_blend"));
+    TEST_ASSERT_EQUAL_STRING("4 OK COUNTS gest_blend 0 0 0 0 0 5 5 5 5 5", send(0, "4 COUNTS gest_blend"));
     TEST_ASSERT_EQUAL_STRING("5 OK NEW_USER 1002", send(0, "5 NEW_USER"));  // 1002 never calibrated: free
     send(0, "6 DELETE_USER 1002");
     TEST_ASSERT_EQUAL_STRING("7 OK NEW_USER 1003", send(0, "7 NEW_USER"));  // a deleted number stays taken

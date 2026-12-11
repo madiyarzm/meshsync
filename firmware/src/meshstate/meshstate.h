@@ -255,7 +255,7 @@ constexpr uint32_t DIGIT_MAX_PER_CLASS = 1000000;
 // mesh-wide count per digit under 2^25, so the exact 64-bit math in the digit model fits.
 static_assert(uint64_t(MAX_DEVICES) * DIGIT_MAX_PER_CLASS < (uint64_t(1) << 25), "digit totals too large");
 
-constexpr int GESTURE_CLASSES = 3;     // 0 neutral, 1 eyebrow raise, 2 smile
+constexpr int GESTURE_CLASSES = 5;     // 0 neutral, 1 brows raised, 2 smile, 3 wink, 4 mouth open
 constexpr int FACE_FEATURES = 12;      // features per frame, scaled x1000 by the browser
 constexpr int GAZE_DIM = FACE_FEATURES + 1;  // + bias term
 constexpr int GAZE_TARGETS = 2;        // screen x, y
