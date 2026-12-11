@@ -7,6 +7,8 @@
 //   .pio/build/native/program --seeds 500     automated test: convergence + no resurrection
 //   .pio/build/native/program --capacity 50   more people than MAX_SLOTS: refusals, no corruption
 //   .pio/build/native/program --hops 50       relays in a line: time per hop, broadcast savings
+//   .pio/build/native/program --hub [hubs]    a hub for the desktop app (app/): the USB text protocol on
+//                                             stdin/stdout, hub A of a line of simulated hubs, real time
 //
 // Exit code 1 if any check fails.
 
@@ -933,7 +935,119 @@ static int run_hops_seeds(int seeds) {
     return ok == seeds ? 0 : 1;
 }
 
+// --hub: the face-mode text protocol (firmware/face_app.h) on stdin/stdout, so the desktop app in
+// app/ runs without a board. Same FaceApp code as the firmware, attached to hub A of a line
+// A - B - C; the world advances in real time. Ends when stdin closes.
+#include <sys/select.h>
+#include <unistd.h>
+
+#include <chrono>
+
+#include "face_app.h"
+
+static FaceApp hub_app;
+
+static void hub_write_line(void* context, const char* line) {
+    (void)context;
+    std::fputs(line, stdout);
+    std::fputc('\n', stdout);
+}
+
+static uint32_t hub_micros() {
+    using namespace std::chrono;
+    return uint32_t(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+static void hub_observe(void* context, int from, int to, const uint8_t* data, size_t length) {
+    (void)context;
+    if (to == 0) {
+        hub_app.on_radio_packet(data, length, 0, world.now_ms());  // 0: no RSSI in the simulator
+    } else if (to < 0 && from == 0) {
+        hub_app.on_radio_send(data, length);
+    }
+}
+
+static int run_hub(int num_hubs) {
+    const sim::FaultConfig hub_faults = {0.10, 0.02, 0.005, 2, 20};  // same as the page's simulated hub
+    world.reset(1, num_hubs, hub_faults);
+    world.set_line();
+    world.set_observer(hub_observe, nullptr);
+    int events_forwarded = world.event_count();
+    hub_app.begin('A', sim::SIM_APP, &world.replica(0), &world.engine(0), hub_write_line, hub_micros, nullptr);
+    hub_app.boot();
+    std::fflush(stdout);
+
+    char line[FACE_MAX_LINE + 1];
+    size_t length = 0;
+    bool too_long = false;
+    auto start = std::chrono::steady_clock::now();
+    uint32_t world_start_ms = world.now_ms();
+    while (true) {
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(STDIN_FILENO, &readable);
+        timeval wait = {0, 5000};  // 5 ms, one world step
+        if (select(STDIN_FILENO + 1, &readable, nullptr, nullptr, &wait) > 0) {
+            char chunk[512];
+            ssize_t got = read(STDIN_FILENO, chunk, sizeof(chunk));
+            if (got <= 0) {
+                return 0;  // the app closed the pipe
+            }
+            for (ssize_t i = 0; i < got; i++) {
+                char c = chunk[i];
+                if (c == '\r') {
+                    continue;
+                }
+                if (c != '\n') {
+                    if (length < FACE_MAX_LINE) {
+                        line[length++] = c;
+                    } else {
+                        too_long = true;  // drop the rest, like the firmware
+                    }
+                    continue;
+                }
+                line[length] = '\0';
+                if (too_long) {
+                    std::printf("0 ERR BAD_LINE\n");  // same as the firmware
+                } else if (length > 0) {
+                    hub_app.handle_line(line, world.now_ms());
+                }
+                length = 0;
+                too_long = false;
+            }
+        }
+        // Catch the world up with the wall clock, forwarding hub A's sync events.
+        auto elapsed = std::chrono::steady_clock::now() - start;
+        uint32_t target_ms =
+            world_start_ms + uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
+        while (world.now_ms() + sim::World::STEP_MS <= target_ms) {
+            world.advance(sim::World::STEP_MS);
+            int fresh = world.event_count() - events_forwarded;
+            if (fresh > sim::World::EVENT_LOG) {
+                fresh = sim::World::EVENT_LOG;
+            }
+            for (int i = fresh - 1; i >= 0; i--) {
+                const sim::World::EventView& event = world.event(i);
+                if (event.hub == 0) {
+                    hub_app.on_sync_event(SyncEvent(event.kind), event.id);
+                }
+            }
+            events_forwarded = world.event_count();
+            hub_app.tick(world.now_ms());
+        }
+        std::fflush(stdout);
+    }
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::strcmp(argv[1], "--hub") == 0) {
+        int hubs = argc >= 3 ? std::atoi(argv[2]) : 3;
+        if (hubs < 1 || hubs > MAX_DEVICES) {
+            std::printf("hubs must be 1-%d\n", MAX_DEVICES);
+            return 1;
+        }
+        return run_hub(hubs);
+    }
     if (argc == 3 && std::strcmp(argv[1], "--seeds") == 0) {
         return run_seeds(std::atoi(argv[2]));
     }
