@@ -23,6 +23,8 @@
 // weights, and hubs won't use a model trained before a deletion they know about.
 //
 // Assumes every member hears every other member directly (one radio hop), like boards on a desk.
+// A member out of the leader's range just stops getting new models (PreVote keeps it from
+// disrupting the others); a leader that can't reach a majority steps down (CheckQuorum).
 
 #include <cstddef>
 #include <cstdint>
@@ -179,13 +181,15 @@ public:
     virtual bool save(int which, const uint8_t* data, size_t length) = 0;
     static constexpr int DURABLE = 0;
     static constexpr int MODEL = 1;
+    static constexpr int PENDING = 2;  // a model the log refers to but that isn't applied yet
+    static constexpr int RECORDS = 3;
 };
 
 template <int CAPACITY>
 class MemoryRoundStore : public RoundStore {
 public:
     size_t load(int which, uint8_t* out, size_t capacity) override {
-        if (which < 0 || which > 1 || length_[which] == 0 || length_[which] > capacity) {
+        if (which < 0 || which >= RECORDS || length_[which] == 0 || length_[which] > capacity) {
             return 0;
         }
         for (size_t i = 0; i < length_[which]; i++) {
@@ -194,7 +198,7 @@ public:
         return length_[which];
     }
     bool save(int which, const uint8_t* data, size_t length) override {
-        if (which < 0 || which > 1 || length > CAPACITY) {
+        if (which < 0 || which >= RECORDS || length > CAPACITY) {
             return false;
         }
         for (size_t i = 0; i < length; i++) {
@@ -204,12 +208,12 @@ public:
         saves++;
         return true;
     }
-    void wipe() { length_[0] = length_[1] = 0; }
+    void wipe() { length_[0] = length_[1] = length_[2] = 0; }
     uint32_t saves = 0;
 
 private:
-    uint8_t data_[2][CAPACITY];
-    size_t length_[2] = {0, 0};
+    uint8_t data_[RECORDS][CAPACITY];
+    size_t length_[RECORDS] = {0, 0, 0};
 };
 
 constexpr size_t RAFT_DURABLE_BYTES = 4 + 1 + 4 + 4 + ROUND_STATE_BYTES + 1 + RAFT_MAX_LOG * LOG_ENTRY_BYTES;  // 839
@@ -253,6 +257,7 @@ constexpr int MIN_TRAIN_SAMPLES = 10;
 constexpr int TRAIN_STEPS_PER_TICK = 128;        // keeps one tick short on the ESP32
 constexpr uint32_t BLOB_RETRY_MS = 300;
 constexpr int BLOB_MAX_RETRIES = 6;
+constexpr uint32_t SUPERSEDE_AFTER_MS = 3000;   // new leader: give up on a model lost with the old one
 
 enum class Role : uint8_t { Follower = 0, Candidate = 1, Leader = 2 };
 
@@ -320,6 +325,7 @@ private:
     int majority() const;
     void persist();
     void become_follower(uint32_t term, int leader, uint32_t now_ms);
+    void start_pre_vote(uint32_t now_ms);
     void start_election(uint32_t now_ms);
     void become_leader(uint32_t now_ms);
     void reset_election_timer(uint32_t now_ms);
@@ -331,7 +337,7 @@ private:
     bool have_blob(uint32_t crc) const;
     bool find_blob(uint32_t crc, ModelBlob& out) const;
 
-    void send_vote_request();
+    void send_vote_request(bool pre);
     void send_append(uint8_t target, uint32_t now_ms);
     void send_snapshot(uint8_t target);
     void send_reply(uint8_t leader, bool success, uint32_t match);
@@ -354,6 +360,8 @@ private:
     void want_blob(uint32_t crc, uint8_t source, uint32_t now_ms);
     void blob_arrived(const ModelBlob& blob, uint32_t crc, uint32_t now_ms);
     bool blob_needed(uint32_t crc) const;
+    bool replaced_later(uint32_t index) const;
+    void keep_pending(const ModelBlob& blob, uint32_t crc);  // pending_ = blob, saved to flash
     bool sample_dead(const PointerSample& sample) const;
     static bool sample_dead_thunk(void* context, const PointerSample& sample);
     void send_packet(uint8_t* buffer, size_t length);
@@ -380,6 +388,11 @@ private:
     uint32_t last_vote_request_ms_ = 0;
     uint8_t votes_ = 0;
     uint32_t last_leader_contact_ms_ = 0;
+    // PreVote (Raft thesis 9.6): ask "would you vote for me?" before raising the term, so a hub
+    // that can't hear the leader (out of range) can't push everyone into needless elections.
+    bool pre_voting_ = false;
+    uint8_t pre_votes_ = 0;
+    uint32_t became_leader_ms_ = 0;
 
     // leader only
     uint32_t next_index_[MAX_DEVICES] = {};

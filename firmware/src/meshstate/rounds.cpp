@@ -86,8 +86,8 @@ uint32_t xorshift(uint32_t& state) {
 }
 
 // Packet sizes before the 4-byte CRC.
-constexpr size_t VOTE_REQUEST_BYTES = 3 + 12;
-constexpr size_t VOTE_BYTES = 3 + 1 + 4 + 1;
+constexpr size_t VOTE_REQUEST_BYTES = 3 + 12 + 1;  // + 1: pre-vote flag
+constexpr size_t VOTE_BYTES = 3 + 1 + 4 + 1 + 1;
 constexpr size_t APPEND_HEADER_BYTES = 3 + 1 + 16 + 1;
 constexpr size_t APPEND_REPLY_BYTES = 3 + 1 + 4 + 1 + 4 + 4 + 4 + 4 + 4 + 2 + 2 + 1;
 constexpr size_t BLOB_REQUEST_BYTES = 3 + 1 + 4 + 1;
@@ -275,6 +275,14 @@ void RoundEngine::begin(uint8_t device, uint8_t members, Replica* replica, Sampl
         }
     }
     model_version_++;
+    pending_crc_ = 0;
+    if (store_ != nullptr && store_->load(RoundStore::PENDING, blob_buffer_, sizeof(blob_buffer_)) == MODEL_BLOB_BYTES &&
+        decode_model(blob_buffer_, MODEL_BLOB_BYTES, pending_)) {
+        pending_crc_ = crc32(blob_buffer_, MODEL_BLOB_BYTES);
+        if (pending_crc_ == 0) {
+            pending_crc_ = 1;
+        }
+    }
 
     role_ = Role::Follower;
     leader_ = -1;
@@ -290,7 +298,6 @@ void RoundEngine::begin(uint8_t device, uint8_t members, Replica* replica, Sampl
     rounds_wanted_ = 0;
     round_end_ms_ = now_ms;
     collect_round_ = 0;
-    pending_crc_ = 0;
     update_ready_ = false;
     update_round_ = 0;
     update_crc_ = 0;
@@ -375,10 +382,24 @@ void RoundEngine::become_follower(uint32_t term, int leader, uint32_t now_ms) {
     role_ = Role::Follower;
     collect_round_ = 0;
     if (leader >= 0) {
+        pre_voting_ = false;
         leader_ = leader;
         last_leader_contact_ms_ = now_ms;
         reset_election_timer(now_ms);
     }
+}
+
+void RoundEngine::start_pre_vote(uint32_t now_ms) {
+    pre_voting_ = true;
+    pre_votes_ = uint8_t(1u << device_);
+    reset_election_timer(now_ms);
+    if (count_bits(pre_votes_) >= majority()) {
+        pre_voting_ = false;
+        start_election(now_ms);  // a cluster of one
+        return;
+    }
+    send_vote_request(true);
+    last_vote_request_ms_ = now_ms;
 }
 
 void RoundEngine::start_election(uint32_t now_ms) {
@@ -394,13 +415,15 @@ void RoundEngine::start_election(uint32_t now_ms) {
         become_leader(now_ms);  // a cluster of one
         return;
     }
-    send_vote_request();
+    send_vote_request(false);
     last_vote_request_ms_ = now_ms;
 }
 
 void RoundEngine::become_leader(uint32_t now_ms) {
     role_ = Role::Leader;
     leader_ = device_;
+    pre_voting_ = false;
+    became_leader_ms_ = now_ms;
     for (int m = 0; m < MAX_DEVICES; m++) {
         next_index_[m] = last_index() + 1;
         match_index_[m] = 0;
@@ -480,11 +503,24 @@ uint32_t RoundEngine::durable_match() const {
     uint32_t from = (applied_index_ > commit_index_ ? applied_index_ : commit_index_) + 1;
     for (uint32_t index = from; index <= last_index(); index++) {
         const LogEntry* entry = entry_at(index);
-        if (entry != nullptr && entry->kind == uint8_t(LogKind::ModelCommit) && !have_blob(entry->model_crc)) {
+        if (entry != nullptr && entry->kind == uint8_t(LogKind::ModelCommit) && !have_blob(entry->model_crc) &&
+            !replaced_later(index)) {
             return index - 1;
         }
     }
     return last_index();
+}
+
+// A model entry followed by a later one is never installed (see apply_committed), so its model
+// isn't needed: that's how a leader gets past a model that was lost with an old leader.
+bool RoundEngine::replaced_later(uint32_t index) const {
+    for (uint32_t later = index + 1; later <= last_index(); later++) {
+        const LogEntry* next = entry_at(later);
+        if (next != nullptr && next->kind == uint8_t(LogKind::ModelCommit)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void RoundEngine::advance_commit() {
@@ -580,14 +616,15 @@ void RoundEngine::send_packet(uint8_t* buffer, size_t length) {
     stats_.packets_sent++;
 }
 
-void RoundEngine::send_vote_request() {
+void RoundEngine::send_vote_request(bool pre) {
     uint8_t* p = buffer_;
     write_u8(p, PACKET_MAGIC);
     write_u8(p, uint8_t(RoundPacket::VoteRequest));
     write_u8(p, device_);
-    write_u32(p, durable_.term);
+    write_u32(p, pre ? durable_.term + 1 : durable_.term);  // a pre-vote asks about the next term
     write_u32(p, last_index());
     write_u32(p, term_at(last_index()));
+    write_u8(p, pre ? 1 : 0);
     send_packet(buffer_, VOTE_REQUEST_BYTES);
 }
 
@@ -728,15 +765,23 @@ void RoundEngine::on_vote_request(const uint8_t* p, uint8_t sender, uint32_t now
     uint32_t term = read_u32(p);
     uint32_t their_last_index = read_u32(p);
     uint32_t their_last_term = read_u32(p);
-    if (term > durable_.term) {
-        become_follower(term, -1, now_ms);
-    }
+    bool pre = read_u8(p) != 0;
+    uint32_t my_last_term = term_at(last_index());
+    bool up_to_date = their_last_term > my_last_term ||
+                      (their_last_term == my_last_term && their_last_index >= last_index());
     bool granted = false;
-    if (term == durable_.term && (durable_.voted_for < 0 || durable_.voted_for == int8_t(sender))) {
-        uint32_t my_last_term = term_at(last_index());
-        bool up_to_date = their_last_term > my_last_term ||
-                          (their_last_term == my_last_term && their_last_index >= last_index());
-        if (up_to_date) {
+    if (pre) {
+        // Changes nothing here. "No" while we still hear a leader: then the asker is the one
+        // who is cut off, and an election would only disturb a working cluster.
+        bool leader_alive = role_ == Role::Leader ||
+                            (leader_ >= 0 && now_ms - last_leader_contact_ms_ < RAFT_ELECTION_MIN_MS);
+        granted = term > durable_.term && up_to_date && !leader_alive;
+    } else {
+        if (term > durable_.term) {
+            become_follower(term, -1, now_ms);
+        }
+        if (term == durable_.term && (durable_.voted_for < 0 || durable_.voted_for == int8_t(sender)) &&
+            up_to_date) {
             granted = true;
             durable_.voted_for = int8_t(sender);
             persist();
@@ -748,8 +793,9 @@ void RoundEngine::on_vote_request(const uint8_t* p, uint8_t sender, uint32_t now
     write_u8(out, uint8_t(RoundPacket::Vote));
     write_u8(out, device_);
     write_u8(out, sender);
-    write_u32(out, durable_.term);
+    write_u32(out, pre ? term : durable_.term);  // a pre-vote answer echoes the term asked about
     write_u8(out, granted ? 1 : 0);
+    write_u8(out, pre ? 1 : 0);
     send_packet(buffer_, VOTE_BYTES);
 }
 
@@ -757,6 +803,17 @@ void RoundEngine::on_vote(const uint8_t* p, uint8_t sender, uint32_t now_ms) {
     uint8_t target = read_u8(p);
     uint32_t term = read_u32(p);
     bool granted = read_u8(p) != 0;
+    bool pre = read_u8(p) != 0;
+    if (pre) {
+        if (target == device_ && pre_voting_ && role_ != Role::Leader && term == durable_.term + 1 && granted) {
+            pre_votes_ |= uint8_t(1u << sender);
+            if (count_bits(pre_votes_) >= majority()) {
+                pre_voting_ = false;
+                start_election(now_ms);
+            }
+        }
+        return;
+    }
     if (term > durable_.term) {
         become_follower(term, -1, now_ms);
         return;
@@ -1018,8 +1075,18 @@ void RoundEngine::blob_arrived(const ModelBlob& blob, uint32_t crc, uint32_t now
         }
     }
     if (blob_needed(crc)) {
-        pending_ = blob;  // never overwrite pending_ with something nobody asked for
-        pending_crc_ = crc;
+        keep_pending(blob, crc);  // never overwrite pending_ with something nobody asked for
+    }
+}
+
+// Raft's rule: vouch only for what is on stable storage. A hub that vouched for a model and then
+// lost power must still have it, or a committed entry could point at a model nobody holds.
+void RoundEngine::keep_pending(const ModelBlob& blob, uint32_t crc) {
+    pending_ = blob;
+    pending_crc_ = crc;
+    if (store_ != nullptr) {
+        encode_model(pending_, blob_buffer_, sizeof(blob_buffer_));
+        store_->save(RoundStore::PENDING, blob_buffer_, MODEL_BLOB_BYTES);
     }
 }
 
@@ -1119,6 +1186,22 @@ void RoundEngine::leader_rounds(uint32_t now_ms) {
     if (wants_rounds_ && rounds_wanted_ < ROUNDS_PER_CHANGE) {
         rounds_wanted_ = ROUNDS_PER_CHANGE;  // our own new samples (recorded while we were a follower)
     }
+    // An entry from an older term names a model nobody here holds (it left with the old leader).
+    // After a few seconds of asking, close that round again with the model we have instead.
+    uint32_t vouched = durable_match();
+    if (vouched < last_index() && now_ms - became_leader_ms_ > SUPERSEDE_AFTER_MS) {
+        const LogEntry* lost = entry_at(vouched + 1);
+        if (lost != nullptr && lost->term < durable_.term && lost->kind == uint8_t(LogKind::ModelCommit) &&
+            (state_.model_crc == 0 || model_held_crc_ == state_.model_crc)) {
+            LogEntry again = {durable_.term, uint8_t(LogKind::ModelCommit), lost->round, lost->base_crc,
+                              state_.model_crc, state_.model_samples, lost->epoch_sum};
+            if (append_local(again)) {
+                became_leader_ms_ = now_ms;  // don't stack these up
+                last_append_ms_ = now_ms - RAFT_HEARTBEAT_MS;
+            }
+            return;
+        }
+    }
     uint32_t round = 0;
     if (!log_round_open(round)) {
         bool settled = applied_index_ == last_index() &&
@@ -1192,13 +1275,14 @@ void RoundEngine::finish_round(uint32_t now_ms) {
     LogEntry commit = {durable_.term, uint8_t(LogKind::ModelCommit), collect_round_, state_.base_crc, 0, 0,
                        state_.epoch_sum};
     if (sum_samples_ > 0) {
-        pending_.round = collect_round_;
-        pending_.samples = sum_samples_;
-        pending_.epoch_sum = state_.epoch_sum;
+        ModelBlob average;
+        average.round = collect_round_;
+        average.samples = sum_samples_;
+        average.epoch_sum = state_.epoch_sum;
         for (int k = 0; k < MLP_PARAMS; k++) {
-            pending_.mlp.w[k] = float(sum_[k] / double(sum_samples_));  // FedAvg: weighted mean
+            average.mlp.w[k] = float(sum_[k] / double(sum_samples_));  // FedAvg: weighted mean
         }
-        pending_crc_ = model_crc(pending_);
+        keep_pending(average, model_crc(average));  // on flash before the entry exists
         commit.model_crc = pending_crc_;
         commit.samples = sum_samples_;
     } else {
@@ -1443,11 +1527,29 @@ void RoundEngine::tick(uint32_t now_ms) {
         seen_epoch_sum_ = epochs;
     }
     if (role_ != Role::Leader && int32_t(now_ms - election_deadline_ms_) >= 0) {
-        start_election(now_ms);  // no leader heard for a while
+        if (role_ == Role::Candidate) {
+            start_election(now_ms);  // split vote: try again with a new term
+        } else {
+            start_pre_vote(now_ms);  // no leader heard for a while: could we win?
+        }
     }
-    if (role_ == Role::Candidate && now_ms - last_vote_request_ms_ >= RAFT_VOTE_RETRY_MS) {
-        send_vote_request();  // the radio loses packets: ask again
+    if ((role_ == Role::Candidate || pre_voting_) && now_ms - last_vote_request_ms_ >= RAFT_VOTE_RETRY_MS) {
+        send_vote_request(role_ != Role::Candidate);  // the radio loses packets: ask again
         last_vote_request_ms_ = now_ms;
+    }
+    if (role_ == Role::Leader && now_ms - became_leader_ms_ > RAFT_ELECTION_MAX_MS) {
+        // CheckQuorum: a leader that hears no majority steps down (it could commit nothing anyway).
+        int heard = 1;
+        for (int m = 0; m < MAX_DEVICES; m++) {
+            if (m != device_ && ((members_ >> m) & 1u) && now_ms - last_heard_ms_[m] < RAFT_ELECTION_MAX_MS) {
+                heard++;
+            }
+        }
+        if (heard < majority()) {
+            role_ = Role::Follower;
+            leader_ = -1;
+            reset_election_timer(now_ms);
+        }
     }
     if (role_ == Role::Leader) {
         advance_commit();
