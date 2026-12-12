@@ -50,9 +50,15 @@ leader, an event log, settings, and (with simulated boards) a switch to cut a bo
 macOS asks for **Camera** and **Accessibility** permission for the terminal app (without
 Accessibility, the cursor moves but clicks are dropped). Settings are in `app/settings.py`.
 
+<img src="media/boards.png" width="300" align="right" alt="Three ESP32 hubs labelled A, B and C on a desk in front of the laptop">
+
 **Boards:** ESP32 dev boards (tested: ESP32-D0WD-V3, CP2102). Set `BOARD_LETTER` in
 `firmware/config.h` for each, then flash with the Arduino IDE (esp32 core 3.x) or
 `pio run -e esp32dev -t upload`. Members of the Raft group are set by `RAFT_MEMBERS` (A, B, C).
+Any board in range can be the hub on USB; the others only need power. The photo shows the three
+hubs used for this project.
+
+<br clear="right">
 
 ## Tests and simulator
 
