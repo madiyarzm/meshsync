@@ -38,6 +38,7 @@ import math
 import os
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -223,15 +224,41 @@ def camera_permission_ok():
     return result.get('granted', False)
 
 
-def accessibility_ok():
-    """False if macOS will silently ignore our cursor moves (no Accessibility permission)."""
+def accessibility_ok(prompt=False):
+    """False if macOS will drop our clicks: without the Accessibility permission it still lets
+    cursor moves through but silently ignores clicks and scrolling. prompt=True shows macOS's own
+    'allow this app to control your computer' dialog."""
     if sys.platform != 'darwin':
         return True
     try:
         import HIServices  # comes with pynput on macOS (pyobjc)
+        if prompt:
+            return bool(HIServices.AXIsProcessTrustedWithOptions({HIServices.kAXTrustedCheckOptionPrompt: True}))
         return bool(HIServices.AXIsProcessTrusted())
     except Exception:
-        return True  # can't tell; pynput will warn
+        return True  # can't tell
+
+
+def host_app():
+    """The app macOS asks permission for: the .app this terminal session runs in (Terminal, iTerm,
+    Visual Studio Code...). Found by walking up the parent processes."""
+    pid = os.getpid()
+    for _ in range(15):
+        try:
+            out = subprocess.run(['ps', '-o', 'ppid=,comm=', '-p', str(pid)], capture_output=True,
+                                 text=True, timeout=2).stdout.strip()
+        except Exception:
+            break
+        if not out:
+            break
+        parent, _, command = out.partition(' ')
+        command = command.strip()
+        if '.app/' in command:
+            return command.split('.app/')[0].rsplit('/', 1)[-1]
+        pid = int(parent)
+        if pid <= 1:
+            break
+    return 'your terminal app'
 
 
 # ======================================================================================
@@ -477,6 +504,7 @@ class Worker:
         self.preview_at = 0
         self.requests = []              # from the panel's buttons: 'pause', 'recalibrate'
         self.accuracy = None            # result of the last accuracy check
+        self.clicks_blocked = None      # macOS app name while clicks are being dropped (no Accessibility)
         if dashboard is not None:
             dashboard.on_command = self._on_command
 
@@ -577,7 +605,7 @@ class Worker:
 
     # --- the page (dashboard) ------------------------------------------------------------
 
-    STICKY = ('READY', 'ACCURACY', 'COUNTS', 'SETTINGS')  # repeated to a page that connects later (or reloads)
+    STICKY = ('READY', 'ACCURACY', 'COUNTS', 'SETTINGS', 'BLOCKED')  # repeated to a page that connects later (or reloads)
 
     def _app(self, line):
         if line.split(' ', 1)[0] in self.STICKY:
@@ -865,7 +893,7 @@ class Worker:
                           f'{"" if fields[11] == "1" else " - not ready"}')
 
     def _track(self):
-        last_status, logged, last_feed, last_counts = None, 0, 0, 0
+        last_status, logged, last_feed, last_counts, last_permission = None, 0, 0, 0, 0
         while not self.stop.is_set():
             if not self.hub.connected:
                 raise RuntimeError('The hub disconnected (USB cable, or the board restarted).')
@@ -907,8 +935,16 @@ class Worker:
                 print('status:', tracker.status)
                 last_status = tracker.status
             for when, action, x, y in tracker.log[logged:]:
-                print(f'{action.replace("_", " ")} at {x},{y}')
+                blocked = self.clicks_blocked and action in ('click', 'double_click', 'right_click', 'drag_start')
+                print(f'{action.replace("_", " ")} at {x},{y}' +
+                      (f'  <- macOS blocks it: allow Accessibility for {self.clicks_blocked}' if blocked else ''))
             logged = len(tracker.log)
+            if self.clicks_blocked and t - last_permission >= 3000:
+                last_permission = t
+                if accessibility_ok():
+                    self.clicks_blocked = None
+                    self._app('BLOCKED -')
+                    self._log('macOS now allows clicks')
 
 
 # ======================================================================================
@@ -997,6 +1033,9 @@ class Ui:
     def draw_panel(self, ui):
         self._show_preview(self.preview_label, 'panel')
         text, color = self._status_text(ui.get('status', 'starting'))
+        if self.worker.clicks_blocked:
+            text, color = (f'Clicks are blocked by macOS. Allow {self.worker.clicks_blocked} in System Settings > '
+                           'Privacy & Security > Accessibility, then quit and reopen it.', '#d64545')
         self.status_label.configure(text=text, fg=color)
         gesture = ui.get('gesture')
         self.face_label.configure(text=f'Face: {core.FACE_NAMES[gesture[0]]} {gesture[1] // 10}%' if gesture else 'Face: -')
@@ -1322,15 +1361,19 @@ def main():
                   f'{hub.request("HELLO 1")[0]}" in the other computer\'s Bluetooth settings.')
         mouse = BleMouse(hub)
     else:
-        if not accessibility_ok():
-            print('WARNING: no Accessibility permission, so the cursor will not move. Allow this terminal app in\n'
-                  '  System Settings -> Privacy & Security -> Accessibility, then restart it.')
         mouse = RealMouse()
     dashboard = None if args.no_dashboard else Dashboard()
     if dashboard is not None and dashboard.ok:
         print(f'dashboard: http://localhost:{PAGE_PORT}')
 
     worker = Worker(hub, mouse, screen, args, calibrate, dashboard, user)
+    if not args.dry_run and args.output == 'os' and not accessibility_ok(prompt=True):
+        app = host_app()
+        worker.clicks_blocked = app
+        worker._app(f'BLOCKED {app.replace(" ", "_")}')
+        print('\n' + '=' * 78 + f'\nmacOS is blocking clicks: the cursor can move, but clicks and scrolling are dropped.\n'
+              f'Allow "{app}" in System Settings > Privacy & Security > Accessibility\n'
+              f'(macOS just opened a dialog for it), then quit {app} completely (Cmd+Q) and start again.\n' + '=' * 78)
     worker.hub_letter = Dashboard.hello_lines[0].split()[3]
     worker._hello()
     worker._send_settings()

@@ -113,6 +113,8 @@ function handleApp(f) {
   } else if (f[1] === 'SETTINGS') {
     state.settings = { speed: +f[2], smoothing: +f[3], hold: +f[4], shared: +f[5] };
     showSettings();
+  } else if (f[1] === 'BLOCKED') {
+    state.blocked = f[2] === '-' ? null : f[2].replace(/_/g, ' ');
   } else if (f[1] === 'LOG') {
     addLog('app', f.slice(2).join(' '));
   }
@@ -322,7 +324,9 @@ function renderMap() {
 function renderLeft() {
   const a = state.app;
   $('status').textContent = !state.connected ? 'Start the desktop app'
-    : !a ? 'Starting' : a.paused ? 'Paused (raise your eyebrows to resume)' : STATUS_TEXT[a.status] || a.status;
+    : state.blocked ? `Clicks are blocked by macOS. Allow ${state.blocked} in System Settings > Privacy & Security > Accessibility, then quit and reopen it.`
+      : !a ? 'Starting' : a.paused ? 'Paused (raise your eyebrows to resume)' : STATUS_TEXT[a.status] || a.status;
+  $('status').style.color = state.blocked ? 'var(--cut)' : '';
   $('face').textContent = a && a.gesture >= 0 ? `Face: ${GESTURES[a.gesture]} (${a.percent}% sure)` : '';
   $('hold').style.width = `${a && a.hold && a.hold !== '-' ? a.holdPercent : 0}%`;
   $('pause').textContent = a && a.paused ? 'Resume' : 'Pause';
