@@ -5,7 +5,7 @@ Turn your head to move the cursor; wink, smile or open your mouth to click, drag
 app. The boards share what they learn over a direct radio link (ESP-NOW): no server, no internet,
 and no video ever leaves the laptop.
 
-[![Demo video: controlling Spotify by face, and the dashboard during a split](media/demo_poster.jpg)](media/meshsync_demo.mp4)
+[![Demo video: the dashboard while hub C is cut off, plus controlling apps by face](media/demo_poster.jpg)](media/meshsync_demo.mp4)
 
 ## How it works
 
