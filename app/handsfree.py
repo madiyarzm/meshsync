@@ -42,13 +42,17 @@ import sys
 import threading
 import time
 
-import core
+os.environ.setdefault('GLOG_minloglevel', '2')       # MediaPipe: errors only, not its startup chatter
+os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '2')
+
+import core  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.join(HERE, '..')
 MODEL_PATH = os.path.join(REPO, 'web', 'vendor', 'face_landmarker.task')
 SIM_PROGRAM = os.path.join(REPO, '.pio', 'build', 'native', 'program')
 HUB_PROTOCOL = 2       # firmware/face_app.h FACE_PROTOCOL this app speaks
+CAMERA_WARMUP_S = 5.0  # a camera may give no frames for a moment after it opens
 MIN_STEP_SAMPLES = 8   # a calibration step with fewer frames (face not seen) is repeated
 RING_SIZE = 34
 RING_OFFSET = 22       # the ring sits below-right of the cursor, so it never covers what you click
@@ -166,6 +170,32 @@ class BleMouse:
 
     def scroll(self, dx, dy):
         self.hub.post(f'MOUSE 0 0 {self.buttons} {max(-127, min(127, int(dy)))}')
+
+
+def camera_permission_ok():
+    """macOS: ask for camera access if nobody has been asked yet, and wait for the answer.
+    Returns False only if access is denied (the caller explains where to turn it on)."""
+    if sys.platform != 'darwin':
+        return True
+    try:
+        import AVFoundation as AV
+    except Exception:
+        return True  # can't tell; opening the camera will show
+    status = AV.AVCaptureDevice.authorizationStatusForMediaType_(AV.AVMediaTypeVideo)
+    if status == 3:
+        return True
+    if status in (1, 2):
+        return False
+    print('macOS is asking for camera access: click "Allow" (camera frames stay on this laptop).')
+    answer = threading.Event()
+    result = {}
+
+    def done(granted):
+        result['granted'] = bool(granted)
+        answer.set()
+    AV.AVCaptureDevice.requestAccessForMediaType_completionHandler_(AV.AVMediaTypeVideo, done)
+    answer.wait(120)
+    return result.get('granted', False)
 
 
 def accessibility_ok():
@@ -383,6 +413,9 @@ class Worker:
         self.cv2, self.mp = cv2, mp
         source, name = choose_camera(self.camera_index)
         print(f'camera: {name}')
+        if not os.path.isfile(str(source)) and not camera_permission_ok():
+            raise RuntimeError('Camera access is off for this terminal app. Turn it on in System Settings -> '
+                               'Privacy & Security -> Camera, then quit and reopen the terminal.')
         self.camera = cv2.VideoCapture(source)
         if not self.camera.isOpened():
             raise RuntimeError('Camera did not open. On macOS: allow Camera for this terminal app, '
@@ -403,10 +436,19 @@ class Worker:
         """(pointer features, gesture features, frame time ms, timing); features None if no face."""
         before = time.perf_counter()
         ok, image = self.camera.read()
+        if not ok and self.frames == 0:
+            # Just opened: some cameras give nothing for a moment. Only a video file ends for real.
+            deadline = time.monotonic() + (0 if os.path.isfile(str(self.camera_index)) else CAMERA_WARMUP_S)
+            while not ok and time.monotonic() < deadline and not self.stop.is_set():
+                time.sleep(0.1)
+                ok, image = self.camera.read()
         read = time.perf_counter()
         taken = now_ms()
         if not ok:
-            raise RuntimeError('Camera stopped giving frames (unplugged, or permission revoked).')
+            if os.path.isfile(str(self.camera_index)):
+                raise RuntimeError('The video file ended.')
+            raise RuntimeError('The camera gives no frames. Check System Settings -> Privacy & Security -> Camera '
+                               'for this terminal app, and close other apps using the camera.')
         rgb = self.cv2.cvtColor(image, self.cv2.COLOR_BGR2RGB)
         timestamp = max(taken, self.last_timestamp + 1)  # MediaPipe needs increasing timestamps
         self.last_timestamp = timestamp
