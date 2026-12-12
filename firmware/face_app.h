@@ -44,7 +44,7 @@
 //   0 EVENT PEER <letter> <app> <online> <age_ms> <rssi> <packets> <bytes> <hb> <inv> <req> <chunk> <digest> <entries> <heard>
 //     every second for each board heard in the last minute; counts cover the last second, rssi 0 = unknown,
 //     <heard> = hex bit mask of the boards that board hears (bit 0 = A), so the page can draw every link
-//     then <round packets> (Raft/FedAvg packets in the last second)
+//     then <round packets> (Raft/FedAvg packets in the last second) <pointer model round it uses>
 //   0 EVENT RAFT <role F|C|L> <term> <leader letter|-> <commit> <last> <round> <open 0|1> <model round>
 //     <model samples> <ready 0|1> <own samples> <own error> <mesh error> <members hex> <online hex>
 //     <training 0|1> <elections> <rounds committed>   every second; errors x1000 of the screen, -1 = n/a

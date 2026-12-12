@@ -30,8 +30,9 @@ struct HeartbeatPacket {
     uint16_t entries;
     uint32_t digest;
     uint8_t heard;  // bit i = device i was heard in the last PEER_ONLINE_MS (draws the mesh map)
+    uint16_t model;  // round of the pointer model this hub uses (0 = none), so anyone can see versions
 };
-constexpr size_t HEARTBEAT_BYTES = 11;
+constexpr size_t HEARTBEAT_BYTES = 13;
 
 struct InventoryRequestPacket {
     uint8_t sender;
@@ -147,6 +148,7 @@ struct PeerStatus {
     uint16_t entries;
     uint32_t last_inventory_ms;
     uint8_t heard;  // which devices this peer hears (from its heartbeat)
+    uint16_t model; // its pointer model round (from its heartbeat)
 };
 
 class SyncEngine {
@@ -165,6 +167,8 @@ public:
     bool peer_online(int id, uint32_t now_ms) const;
     uint8_t heard_mask(uint32_t now_ms) const;  // bit i = peer i online
     bool syncing() const { return transfer_.active || fetch_.active || wanted_count_ > 0; }
+    // Announced in our heartbeats: the pointer model round we use (rounds.h), for observers.
+    void set_model_version(uint16_t round) { model_version_ = round; }
 
 private:
     struct InventoryFetch {
@@ -245,6 +249,7 @@ private:
     InventoryPacket rx_inventory_;  // 250+ bytes each: members, not stack variables
     InventoryPacket tx_inventory_;
     uint8_t packet_[MAX_PACKET_BYTES];
+    uint16_t model_version_ = 0;
 };
 
 }  // namespace meshstate

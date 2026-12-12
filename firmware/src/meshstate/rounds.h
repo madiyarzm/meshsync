@@ -311,6 +311,7 @@ public:
     // The model to predict with. Changes only when a new model is applied (version goes up).
     bool model_ready() const;
     uint32_t model_version() const { return model_version_; }
+    uint32_t model_round() const { return model_held_crc_ != 0 ? model_.round : 0; }  // 0 = no model held
     const ModelBlob& model() const { return model_; }
 
     RoundStatus status(uint32_t now_ms) const;

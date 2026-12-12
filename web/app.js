@@ -1476,7 +1476,7 @@ function render() {
 
 $('connect-serial').onclick = () => connect('serial');
 $('connect-sim').onclick = () => connect('sim');
-$('connect-app').onclick = () => connect('app');
+if ($('connect-app')) $('connect-app').onclick = () => connect('app');
 // http://localhost:8000/?app (the address the desktop app prints) connects to it right away.
 if (new URLSearchParams(location.search).has('app')) setTimeout(() => connect('app'), 0);
 // Leaving the simulation: the simulated hubs stop, and Chrome asks which USB port to use.

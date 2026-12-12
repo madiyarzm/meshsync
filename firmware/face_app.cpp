@@ -724,11 +724,13 @@ void FaceApp::tick(uint32_t now_ms) {
         uint32_t digest = sync_ != nullptr ? sync_->peer(id).digest : 0;
         unsigned entries = sync_ != nullptr ? sync_->peer(id).entries : 0;
         unsigned heard = sync_ != nullptr ? sync_->peer(id).heard : 0;
-        event("0 EVENT PEER %c %u %d %lu %d %lu %lu %lu %lu %lu %lu %08lx %u %02x %lu", 'A' + id, unsigned(peer.app),
+        unsigned model = sync_ != nullptr ? sync_->peer(id).model : 0;
+        event("0 EVENT PEER %c %u %d %lu %d %lu %lu %lu %lu %lu %lu %08lx %u %02x %lu %u", 'A' + id, unsigned(peer.app),
               online ? 1 : 0, (unsigned long)(now_ms - peer.last_ms), rssi, (unsigned long)peer.packets,
               (unsigned long)peer.bytes, (unsigned long)peer.by_type[1],
               (unsigned long)(peer.by_type[2] + peer.by_type[3]), (unsigned long)peer.by_type[4],
-              (unsigned long)peer.by_type[5], (unsigned long)digest, entries, heard, (unsigned long)peer.rounds);
+              (unsigned long)peer.by_type[5], (unsigned long)digest, entries, heard, (unsigned long)peer.rounds,
+              model);
         peer.packets = 0;
         peer.bytes = 0;
         peer.rssi_sum = 0;

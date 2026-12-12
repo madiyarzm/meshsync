@@ -458,6 +458,9 @@ void World::advance(uint32_t duration_ms) {
             last_flush_ms_ = now_ms_;
         }
         for (int hub = 0; hub < num_hubs_; hub++) {
+            if (rounds_enabled_) {
+                engines_[hub].set_model_version(uint16_t(rounds_[hub].model_round()));
+            }
             engines_[hub].tick(now_ms_);
             if (rounds_enabled_) {
                 rounds_[hub].tick(now_ms_);
@@ -1305,8 +1308,10 @@ static int run_hops_seeds(int seeds) {
 }
 
 // --hub: the face-mode text protocol (firmware/face_app.h) on stdin/stdout, so the desktop app in
-// app/ runs without a board. Same FaceApp code as the firmware, attached to hub A of a line
-// A - B - C; the world advances in real time. Ends when stdin closes.
+// app/ runs without a board. Same FaceApp code as the firmware, attached to hub A of hubs that all
+// hear each other (like boards on a desk); the world advances in real time. Ends when stdin closes.
+// One extra line, for demos: "SIM ISOLATE <letter> <1|0>" cuts that hub off from all others (or
+// reconnects it); answered with "0 SIM ISOLATED <letter> <1|0>".
 #include <sys/select.h>
 #include <unistd.h>
 
@@ -1338,8 +1343,7 @@ static void hub_observe(void* context, int from, int to, const uint8_t* data, si
 
 static int run_hub(int num_hubs) {
     const sim::FaultConfig hub_faults = {0.10, 0.02, 0.005, 2, 20};  // same as the page's simulated hub
-    world.reset(1, num_hubs, hub_faults, true);  // with the pointer model's Raft rounds
-    world.set_line();
+    world.reset(1, num_hubs, hub_faults, true);  // with the pointer model's Raft rounds; all in range
     world.set_observer(hub_observe, nullptr);
     int events_forwarded = world.event_count();
     hub_app.begin('A', sim::SIM_APP, &world.replica(0), &world.engine(0), hub_write_line, hub_micros, nullptr);
@@ -1377,8 +1381,19 @@ static int run_hub(int num_hubs) {
                     continue;
                 }
                 line[length] = '\0';
+                char letter = 0;
+                int on = 0;
                 if (too_long) {
                     std::printf("0 ERR BAD_LINE\n");  // same as the firmware
+                } else if (std::sscanf(line, "SIM ISOLATE %c %d", &letter, &on) == 2 ||
+                           std::sscanf(line, "%*u SIM ISOLATE %c %d", &letter, &on) == 2) {  // with or without an id
+                    int hub = letter - 'A';
+                    if (hub >= 0 && hub < num_hubs) {
+                        for (int other = 0; other < num_hubs; other++) {
+                            world.set_link(hub, other, on == 0);
+                        }
+                        std::printf("0 SIM ISOLATED %c %d\n", letter, on ? 1 : 0);
+                    }
                 } else if (length > 0) {
                     hub_app.handle_line(line, world.now_ms());
                 }

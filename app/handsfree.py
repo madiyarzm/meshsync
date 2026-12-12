@@ -14,7 +14,7 @@ Run (from the repo folder):
     --pointer mlp   use the federated MLP (Raft rounds) instead of the exact ridge model; or auto
     --camera NAME   part of a camera's name; --list-cameras shows them ('auto' = the laptop's own)
     --log           save per-frame timing to data/latency_<time>.csv
-The page http://localhost:8000/?app shows the mesh, the Raft rounds and this app's status.
+The page http://localhost:8000/dashboard.html shows the hubs, model versions and controls.
 
 Faces (change them in settings.py):
     smile, hold and relax  -> left click        (the ring fills green; the cursor holds still)
@@ -263,7 +263,10 @@ class Dashboard:
             request = connection.recv(4096).decode('latin-1')
             key = [line.split(':', 1)[1].strip() for line in request.split('\r\n')
                    if line.lower().startswith('sec-websocket-key:')]
-            if not key:
+            origin = [line.split(':', 1)[1].strip() for line in request.split('\r\n')
+                      if line.lower().startswith('origin:')]
+            # Only our own page may connect: any website could otherwise send commands to localhost.
+            if not key or (origin and origin[0] not in self.ORIGINS):
                 connection.close()
                 return
             accept = base64.b64encode(hashlib.sha1((key[0] + self.GUID).encode()).digest()).decode()
@@ -273,21 +276,63 @@ class Dashboard:
                 self.clients.append(connection)
             for line in self.hello_lines:
                 self._send(connection, line)
-            while connection.recv(1024):  # the page sends nothing but a close frame; wait for it
-                pass
+            while True:
+                text = self._receive(connection)
+                if text is None:
+                    break
+                if self.on_command is not None:
+                    self.on_command(text)
         except OSError:
             pass
         self._drop(connection)
 
+    @staticmethod
+    def _exactly(connection, count):
+        data = b''
+        while len(data) < count:
+            chunk = connection.recv(count - len(data))
+            if not chunk:
+                raise OSError('closed')
+            data += chunk
+        return data
+
+    def _receive(self, connection):
+        """One text message from the page (frames from browsers are masked); None when it closes."""
+        while True:
+            first, second = self._exactly(connection, 2)
+            opcode, length = first & 0x0F, second & 0x7F
+            if length == 126:
+                length = int.from_bytes(self._exactly(connection, 2), 'big')
+            elif length == 127:
+                length = int.from_bytes(self._exactly(connection, 8), 'big')
+            if length > 4096:
+                return None  # the page only sends short commands
+            mask = self._exactly(connection, 4) if second & 0x80 else b'\0\0\0\0'
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(self._exactly(connection, length)))
+            if opcode == 0x8:
+                return None
+            if opcode == 0x1:
+                return payload.decode('utf-8', 'replace')
+            # ping/pong/others: ignore
+
     hello_lines = []
+    on_command = None  # called with each text message from the page (from the reading thread)
+    ORIGINS = (f'http://localhost:{PAGE_PORT}', f'http://127.0.0.1:{PAGE_PORT}')
 
     def _send(self, connection, text):
         data = text.encode()
         if len(data) < 126:
             header = bytes([0x81, len(data)])
-        else:
+        elif len(data) < 65536:
             header = bytes([0x81, 126]) + len(data).to_bytes(2, 'big')
-        connection.sendall(header + data)
+        else:
+            header = bytes([0x81, 127]) + len(data).to_bytes(8, 'big')
+        with self.lock:  # one message at a time per connection
+            connection.sendall(header + data)
+
+    @property
+    def watching(self):
+        return bool(self.clients)
 
     def _drop(self, connection):
         with self.lock:
@@ -388,8 +433,14 @@ class Worker:
     The UI thread only reads `ui` (a dict, replaced as a whole, so reading it needs no lock).
     """
 
-    def __init__(self, hub, mouse, screen_size, args, calibrate, dashboard):
+    def __init__(self, hub, mouse, screen_size, args, calibrate, dashboard, user=0):
         self.hub = hub
+        self.user = user
+        self.hub_letter = '?'
+        self.sticky = {}
+        self.sim = bool(getattr(args, 'sim', False))
+        self.shared = getattr(args, 'shared', 1000)
+        self.feed_at = 0
         self.tracker = core.Tracker(hub, mouse, *screen_size, pointer_model=args.pointer)
         self.camera_index = args.camera
         self.dots = args.dots
@@ -406,6 +457,8 @@ class Worker:
         self.preview_at = 0
         self.requests = []              # from the panel's buttons: 'pause', 'recalibrate'
         self.accuracy = None            # result of the last accuracy check
+        if dashboard is not None:
+            dashboard.on_command = self._on_command
 
     def run(self):
         try:
@@ -493,7 +546,42 @@ class Worker:
         if taken - self.preview_at >= PREVIEW_EVERY_MS:
             self.preview_at = taken
             self._make_preview(image, result.face_landmarks[face] if face >= 0 else None, pointer is not None)
+            if self.dashboard is not None and self.dashboard.watching and taken - self.feed_at >= 200:
+                self.feed_at = taken  # ~5 images a second to the page
+                self._app(f'PREVIEW {self.preview[0]}')
         return pointer, gesture, taken, timing
+
+    # --- the page (dashboard) ------------------------------------------------------------
+
+    STICKY = ('READY', 'ACCURACY', 'COUNTS')  # repeated to a page that connects later (or reloads)
+
+    def _app(self, line):
+        if line.split(' ', 1)[0] in self.STICKY:
+            self.sticky[line.split(' ', 1)[0]] = '0 APP ' + line
+            self._update_hello()
+        if self.dashboard is not None:
+            self.dashboard.send('0 APP ' + line)
+
+    def _update_hello(self):
+        Dashboard.hello_lines = [f'0 APP HUB {self.hub_letter} {1 if self.sim else 0} {core.user_name(self.user)}'] + \
+            [self.sticky[k] for k in self.STICKY if k in self.sticky]
+
+    def _log(self, text):
+        """A plain sentence for the terminal and the page's timeline."""
+        print(text)
+        self._app('LOG ' + text)
+
+    def _hello(self):
+        self._update_hello()
+        if self.dashboard is not None:
+            self.dashboard.send(Dashboard.hello_lines[0])
+
+    def _on_command(self, text):
+        """From the page's buttons (reading thread): only queue known commands; the worker runs them."""
+        words = text.strip().split()
+        known = {'pause': 1, 'recalibrate': 2, 'gestures': 1, 'newuser': 1, 'delete': 1, 'pointer': 2, 'isolate': 3}
+        if words and words[0] in known and len(words) == known[words[0]]:
+            self.requests.append(' '.join(words))
 
     def _make_preview(self, image, points, found):
         """A small mirrored image (like a mirror, so moving left moves left) with the nose marked:
@@ -522,9 +610,11 @@ class Worker:
         session. A step that got almost no frames with a face (looked away) is repeated."""
         added = 0
         steps = list(steps)
+        total = len(steps)
         tries = 0
         while steps and not self.stop.is_set():
             ui, value, settle_ms, record_ms = steps[0]
+            step = total - len(steps) + 1
             added_before = added
             start = now_ms()
             while not self.stop.is_set():
@@ -537,6 +627,8 @@ class Worker:
                 progress = (elapsed - settle_ms) / record_ms if recording else elapsed / settle_ms
                 self.ui = dict(ui, mode='calibrating', recording=recording, progress=progress,
                                face=pointer is not None, status='calibrating')
+                if taken - self.feed_at < 20:  # just sent a preview: send progress with it
+                    self._app(f'CAL {ui["kind"]} {step} {total} {round(100 * progress)} {1 if recording else 0}')
                 if recording and pointer is not None:
                     self.hub.request(make_line(session, value, pointer, gesture))
                     added += 1
@@ -548,13 +640,24 @@ class Worker:
         return added
 
     def _calibrate_pointer(self):
+        started = time.monotonic()
+        self._log(f'{core.user_name(self.user)} is calibrating the pointer with {self.dots} dots')
         session = self.hub.request('SESSION gaze')[0]
         steps = [({'kind': 'dot', 'target': target, 'text': 'Turn your head so your NOSE points at the dot',
                    'sub': 'Look at the dot too. Hold still while it is green.'}, target,
                   core.DOT_SETTLE_MS, core.DOT_RECORD_MS) for target in core.dot_targets(self.dots)]
         added = self._record(session, steps,
                              lambda s, t, p, g: f'ADD {s} {t[0]} {t[1]} ' + ' '.join(map(str, p)))
-        print(f'pointer calibration: {added} samples at {len(steps)} dots')
+        seconds = time.monotonic() - started
+        own, others = 0, 0
+        try:
+            reply = self.hub.request('PREDICT gaze ' + ' '.join(['0'] * 12))
+            own, others = int(reply[4]), int(reply[5])
+        except core.HubError:
+            pass
+        self._log(f'pointer ready in {seconds:.0f} s: {added} samples at {len(steps)} dots'
+                  f'{f", plus {others} shared by other users" if others else ""}')
+        self._app(f'READY {seconds:.1f} {len(steps)} {own} {others}')
         try:
             self.hub.request('ROUND')  # the MLP's training rounds start now, not at the next heartbeat
         except core.HubError:
@@ -571,10 +674,10 @@ class Worker:
     def _check_accuracy(self):
         """Five new dots: how far is the pointer from where you point? (ridge model, shown, not stored)"""
         width, height = self.tracker.width, self.tracker.height
-        errors = []
+        errors, personal_errors = [], []
         for target in CHECK_DOTS:
             start = now_ms()
-            guesses = []
+            guesses, personal = [], []
             while not self.stop.is_set():
                 pointer, gesture, taken, _ = self.next_frame()
                 elapsed = taken - start
@@ -582,11 +685,22 @@ class Worker:
                     break
                 guess = None
                 if pointer is not None:
+                    numbers = ' '.join(map(str, pointer))
                     try:
-                        reply = self.hub.request('PREDICT gaze ' + ' '.join(map(str, pointer)))
+                        reply = self.hub.request('PREDICT gaze ' + numbers)
                         guess = (min(max(int(reply[1]), 0), 1000), min(max(int(reply[2]), 0), 1000))
                     except core.HubError:
                         pass
+                    if elapsed >= CHECK_SETTLE_MS:
+                        # The same face with only your own calibration (shared weight 0), for comparison.
+                        try:
+                            self.hub.request('LAMBDA 0')
+                            reply = self.hub.request('PREDICT gaze ' + numbers)
+                            personal.append((min(max(int(reply[1]), 0), 1000), min(max(int(reply[2]), 0), 1000)))
+                        except core.HubError:
+                            pass
+                        finally:
+                            self.hub.request(f'LAMBDA {self.shared}')
                 if guess is not None and elapsed >= CHECK_SETTLE_MS:
                     guesses.append(guess)
                 self.ui = {'mode': 'calibrating', 'kind': 'check', 'target': target, 'guess': guess,
@@ -594,10 +708,11 @@ class Worker:
                            'sub': 'The cross shows where the cursor would be. Nothing is saved.',
                            'recording': elapsed >= CHECK_SETTLE_MS, 'face': pointer is not None,
                            'progress': min(1.0, elapsed / (CHECK_SETTLE_MS + CHECK_MEASURE_MS)), 'status': 'calibrating'}
-            if guesses:
-                gx = sum(g[0] for g in guesses) / len(guesses) / 1000 * width
-                gy = sum(g[1] for g in guesses) / len(guesses) / 1000 * height
-                errors.append(math.hypot(gx - target[0] / 1000 * width, gy - target[1] / 1000 * height))
+            for found, into in ((guesses, errors), (personal, personal_errors)):
+                if found:
+                    gx = sum(g[0] for g in found) / len(found) / 1000 * width
+                    gy = sum(g[1] for g in found) / len(found) / 1000 * height
+                    into.append(math.hypot(gx - target[0] / 1000 * width, gy - target[1] / 1000 * height))
         if errors:
             typical = sorted(errors)[len(errors) // 2]
             self.accuracy = (typical, max(errors))
@@ -605,8 +720,14 @@ class Worker:
             verdict = ('good: big buttons and links are easy' if percent < 4 else
                        'OK: use fine mode (hold still) for small targets' if percent < 8 else
                        'rough: recalibrate sitting the way you will use it, turning your head more')
+            personal_typical = sorted(personal_errors)[len(personal_errors) // 2] if personal_errors else -1
             print(f'accuracy check: typical error {typical:.0f} px ({percent:.1f}% of the screen width), '
                   f'worst {max(errors):.0f} px - {verdict}')
+            if personal_typical >= 0:
+                self._log(f'accuracy: {typical:.0f} px with shared calibration, {personal_typical:.0f} px with '
+                          f'{core.user_name(self.user)}\'s own samples only')
+            self._app(f'ACCURACY {typical:.0f} {percent:.1f} {personal_typical:.0f} '
+                      f'{personal_typical / width * 100 if personal_typical >= 0 else -1:.1f}')
             self._hold_screen({'kind': 'result', 'text': f'Typical error: {typical:.0f} px ({percent:.1f}% of the screen)',
                                'sub': verdict}, 3500)
 
@@ -622,16 +743,41 @@ class Worker:
 
     def _handle_requests(self):
         while self.requests:
-            request = self.requests.pop(0)
-            if request == 'pause':
+            words = self.requests.pop(0).split()
+            command = words[0]
+            if command == 'pause':
                 actions = self.tracker.actions
                 actions.paused = not actions.paused
                 for action in (actions.release_all() if actions.paused else []):
                     self.tracker._do(action, now_ms())
-                print('paused' if actions.paused else 'resumed', '(button)')
-            elif request == 'recalibrate':
+                self._log('paused' if actions.paused else 'resumed')
+            elif command == 'recalibrate':
+                if len(words) > 1 and words[1] in ('3', '5', '9'):
+                    self.dots = int(words[1])
                 self.calibrate = ['pointer']
                 self._run_calibration()
+            elif command == 'gestures':
+                self.calibrate = ['gestures']
+                self._run_calibration()
+            elif command == 'newuser':
+                self.user = int(self.hub.request('NEW_USER')[0])
+                self.hub.request(f'LAMBDA {self.shared}')
+                self.sticky.clear()  # the numbers were about the previous person
+                self._hello()
+                self._log(f'new user {core.user_name(self.user)}: no calibration of their own yet; '
+                          'the hubs already have everyone else\'s')
+            elif command == 'delete':
+                removed, counter = self.hub.request(f'DELETE_USER {self.user}')
+                self._log(f'deleted {core.user_name(self.user)}\'s data: {removed} calibration slots here; '
+                          'the deletion spreads to every hub, and the pointer network retrains without them')
+            elif command == 'pointer' and words[1] in ('ridge', 'mlp', 'auto'):
+                self.tracker.pointer_model = words[1]
+                self._log({'ridge': 'pointer: exact shared sums (CRDT)', 'mlp': 'pointer: federated network (Raft)',
+                           'auto': 'pointer: federated network when ready, else exact sums'}[words[1]])
+            elif command == 'isolate' and self.sim:
+                letter, on = words[1].upper()[:1], words[2] == '1'
+                self.hub.post(f'SIM ISOLATE {letter} {1 if on else 0}')
+                self._log(f'simulation: hub {letter} {"cut off from the others" if on else "back in range"}')
 
     # --- tracking ----------------------------------------------------------------------
 
@@ -655,7 +801,7 @@ class Worker:
                           f'{"" if fields[11] == "1" else " - not ready"}')
 
     def _track(self):
-        last_status, logged, last_feed = None, 0, 0
+        last_status, logged, last_feed, last_counts = None, 0, 0, 0
         while not self.stop.is_set():
             if not self.hub.connected:
                 raise RuntimeError('The hub disconnected (USB cable, or the board restarted).')
@@ -679,8 +825,20 @@ class Worker:
                 last_feed = t
                 label, probability = tracker.gesture if tracker.gesture else (-1, 0)
                 x, y = tracker.cursor if tracker.cursor else (-1, -1)
-                self.dashboard.send(f'0 APP STATUS {tracker.status.replace(" ", "_")} {label} {probability // 10} '
-                                    f'{round(x)} {round(y)} {tracker.pointer_used} {round(total)}')
+                hold = self.ui['hold']
+                self._app(f'STATUS {tracker.status.replace(" ", "_")} {label} {probability // 10} '
+                          f'{round(x)} {round(y)} {tracker.pointer_used} {round(total)} '
+                          f'{hold[0] if hold else "-"} {round(100 * hold[1]) if hold else 0} '
+                          f'{1 if tracker.actions.paused else 0} {tracker.pointer_model}')
+                if t - last_counts >= 2000:
+                    last_counts = t
+                    try:
+                        counts = [int(v) for v in self.hub.request('COUNTS gest_blend')[1:]]
+                        classes = len(core.GESTURES)
+                        self._app(f'COUNTS {tracker.ridge_counts[0]} {tracker.ridge_counts[1]} '
+                                  f'{sum(counts[:classes])} {sum(counts[classes:])}')
+                    except core.HubError:
+                        pass
             if tracker.status != last_status:
                 print('status:', tracker.status)
                 last_status = tracker.status
@@ -1094,9 +1252,11 @@ def main():
         mouse = RealMouse()
     dashboard = None if args.no_dashboard else Dashboard()
     if dashboard is not None and dashboard.ok:
-        print(f'dashboard: http://localhost:{PAGE_PORT}/?app')
+        print(f'dashboard: http://localhost:{PAGE_PORT}/dashboard.html')
 
-    worker = Worker(hub, mouse, screen, args, calibrate, dashboard)
+    worker = Worker(hub, mouse, screen, args, calibrate, dashboard, user)
+    worker.hub_letter = Dashboard.hello_lines[0].split()[3]
+    worker._hello()
     thread = threading.Thread(target=worker.run, daemon=True)
     thread.start()
     Ui(worker, mouse, root)

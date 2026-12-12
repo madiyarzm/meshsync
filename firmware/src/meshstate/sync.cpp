@@ -41,6 +41,7 @@ size_t write_heartbeat(const HeartbeatPacket& packet, uint8_t* out, size_t capac
     write_u16(out, packet.entries);
     write_u32(out, packet.digest);
     write_u8(out, packet.heard);
+    write_u16(out, packet.model);
     return HEARTBEAT_BYTES;
 }
 
@@ -54,6 +55,7 @@ bool read_heartbeat(const uint8_t* data, size_t length, HeartbeatPacket& out) {
     out.entries = read_u16(in);
     out.digest = read_u32(in);
     out.heard = read_u8(in);
+    out.model = read_u16(in);
     return true;
 }
 
@@ -267,6 +269,7 @@ void SyncEngine::tick(uint32_t now_ms) {
         heartbeat.entries = uint16_t(replica_->slot_count() + replica_->tombstone_count() + replica_->user_count());
         heartbeat.digest = replica_->digest();
         heartbeat.heard = heard_mask(now_ms);
+        heartbeat.model = model_version_;
         send_packet(write_heartbeat(heartbeat, packet_, sizeof(packet_)));
         last_heartbeat_ms_ = now_ms;
     }
@@ -337,6 +340,7 @@ void SyncEngine::handle_heartbeat(const HeartbeatPacket& packet, uint32_t now_ms
     peer.digest = packet.digest;
     peer.entries = packet.entries;
     peer.heard = packet.heard;
+    peer.model = packet.model;
 
     if (packet.digest == replica_->digest() || fetch_.active) {
         return;  // same state, or already reading someone's inventory

@@ -490,6 +490,7 @@ class Tracker:
         self.pointer_used = '-'    # which pointer model answered: ridge / mlp
         self.gesture = None        # (label, probability x1000) of the last frame
         self.hub_ms = 0.0          # round trip of this frame's requests
+        self.ridge_counts = (0, 0)  # pointer samples in the ridge model: yours, shared by others
         self.log = []              # actions taken: (ms, action, x, y)
 
     # --- one frame ---------------------------------------------------------------------
@@ -564,6 +565,8 @@ class Tracker:
             try:
                 reply = self.hub.wait(request_id)
                 answers[model] = (int(reply[0]), int(reply[1])) if model == 'mlp' else (int(reply[1]), int(reply[2]))
+                if model == 'ridge':
+                    self.ridge_counts = (int(reply[4]), int(reply[5]))  # samples: yours, everyone else's
             except HubError as error:
                 errors.append(error.code)
         label, probability = None, 0

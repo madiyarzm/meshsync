@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>meshsync dashboard</title>
+<style>
+  :root {
+    --ground: #f5f6f2;
+    --sheet: #ffffff;
+    --ink: #1e2a2f;
+    --muted: #66767c;
+    --faint: #9aa7ab;
+    --rule: #d9dedb;
+    --merge: #1f8a70;     /* CRDT: merged, always available */
+    --vote: #3b4cca;      /* Raft: agreed by a majority */
+    --behind: #b7791f;
+    --cut: #c0392b;
+    --font: "Avenir Next", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html { background: var(--ground); color: var(--ink); font-family: var(--font); font-size: 16px; }
+  body { margin: 0; line-height: 1.45; font-variant-numeric: tabular-nums; }
+  main { max-width: 1240px; margin: 0 auto; padding: 28px 28px 48px; }
+  h1, h2, h3, p { margin: 0; }
+  button { font: inherit; }
+  :focus-visible { outline: 3px solid var(--vote); outline-offset: 2px; }
+
+  /* ---- header ---- */
+  header { display: flex; align-items: baseline; gap: 18px; flex-wrap: wrap; margin-bottom: 26px; }
+  .brand { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; }
+  .tagline { color: var(--muted); font-size: 16px; flex: 1; min-width: 260px; }
+  .link { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; color: var(--muted); }
+  .link i { width: 9px; height: 9px; border-radius: 50%; background: var(--faint); display: inline-block; }
+  .link.on i { background: var(--merge); }
+
+  /* ---- the version board (the one bold element) ---- */
+  .top { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 28px; align-items: start; }
+  @media (max-width: 960px) { .top { grid-template-columns: minmax(0, 1fr); } }
+  .board { background: var(--sheet); border: 1px solid var(--rule); border-radius: 14px; padding: 22px 24px 20px; }
+  .board h2 { font-size: 15px; font-weight: 600; color: var(--muted); margin-bottom: 14px; }
+  .grid { display: grid; gap: 0; align-items: center; }
+  .grid .corner { }
+  .hubhead { padding: 0 8px 12px; }
+  .hubhead b { font-size: 22px; font-weight: 700; letter-spacing: -0.01em; }
+  .hubhead span { display: block; font-size: 13px; color: var(--muted); min-height: 19px; }
+  .hubhead span.leader { color: var(--vote); font-weight: 600; }
+  .rowhead { padding: 14px 18px 14px 0; border-top: 1px solid var(--rule); }
+  .rowhead b { display: block; font-size: 17px; }
+  .rowhead small { display: block; color: var(--muted); font-size: 13px; line-height: 1.35; max-width: 210px; }
+  .rowhead.crdt b { color: var(--merge); }
+  .rowhead.raft b { color: var(--vote); }
+  .cell { padding: 14px 8px; border-top: 1px solid var(--rule); }
+  .token { display: flex; align-items: center; justify-content: center; height: 64px; border-radius: 12px;
+           color: #fff; font-size: 22px; font-weight: 700; letter-spacing: 0.01em; transition: background .4s; }
+  .token.none { background: repeating-linear-gradient(-45deg, #eef0ee 0 8px, #f7f8f6 8px 16px); color: var(--faint); font-size: 16px; font-weight: 600; }
+  .token.cutoff { outline: 3px dashed var(--cut); outline-offset: 3px; }
+  .note { display: block; font-size: 13px; color: var(--muted); margin-top: 6px; text-align: center; min-height: 19px; }
+  .note.behind { color: var(--behind); font-weight: 600; }
+  .note.cut { color: var(--cut); font-weight: 600; }
+  .cutbtn { display: block; margin: 10px auto 0; font-size: 13px; color: var(--ink); background: none;
+            border: 1px solid var(--rule); border-radius: 999px; padding: 3px 12px; cursor: pointer; }
+  .cutbtn:hover { border-color: var(--ink); }
+  .cutbtn.active { border-color: var(--cut); color: var(--cut); }
+  .verdict { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--rule); font-size: 19px; }
+  .verdict.split { color: var(--behind); }
+
+  /* ---- mesh map ---- */
+  .map h2 { font-size: 15px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
+  .map svg { width: 100%; height: auto; display: block; }
+  .map p { font-size: 13px; color: var(--muted); }
+
+  /* ---- middle: you + calibration ---- */
+  .middle { display: grid; grid-template-columns: 330px minmax(0, 1fr); gap: 28px; margin-top: 30px; }
+  @media (max-width: 960px) { .middle { grid-template-columns: minmax(0, 1fr); } }
+  .you h2, .calib h2, .log h2, .script h2 { font-size: 15px; font-weight: 600; color: var(--muted); margin-bottom: 10px; }
+  .camera { width: 100%; aspect-ratio: 4 / 3; border-radius: 12px; background: var(--ink); object-fit: cover; display: block; }
+  .status { font-size: 18px; font-weight: 600; margin-top: 10px; }
+  .face { color: var(--muted); font-size: 14px; }
+  .hold { height: 6px; border-radius: 3px; background: var(--rule); margin-top: 8px; overflow: hidden; }
+  .hold b { display: block; height: 100%; width: 0; background: var(--merge); transition: width .15s; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .btn { background: var(--sheet); border: 1px solid var(--rule); border-radius: 10px; padding: 7px 12px; cursor: pointer; font-size: 14px; color: var(--ink); }
+  .btn:hover { border-color: var(--ink); }
+  .btn.danger { color: var(--cut); }
+  .btn.danger.armed { background: var(--cut); color: #fff; border-color: var(--cut); }
+  .btn:disabled { opacity: .45; cursor: default; }
+  .segmented { display: flex; margin-top: 14px; border: 1px solid var(--rule); border-radius: 10px; overflow: hidden; }
+  .segmented button { flex: 1; background: var(--sheet); border: 0; padding: 8px 6px; font-size: 13px; cursor: pointer; color: var(--muted); line-height: 1.25; }
+  .segmented button + button { border-left: 1px solid var(--rule); }
+  .segmented button[aria-pressed="true"] { background: var(--ink); color: #fff; }
+  .seglabel { font-size: 13px; color: var(--muted); margin-top: 14px; }
+
+  .calib .sentence { font-size: 24px; line-height: 1.35; letter-spacing: -0.01em; max-width: 30ch; }
+  .calib .sentence.empty { color: var(--faint); }
+  .bars { margin-top: 22px; display: grid; grid-template-columns: 180px minmax(0, 1fr) 120px; gap: 12px 14px; align-items: center; max-width: 640px; }
+  .bars span { font-size: 15px; }
+  .bars .barhead { grid-column: 1 / -1; color: var(--muted); font-size: 13px; }
+  .bars i { display: block; height: 14px; border-radius: 7px; background: var(--rule); overflow: hidden; }
+  .bars i b { display: block; height: 100%; width: 0; border-radius: 7px; transition: width .6s; }
+  .bars em { font-style: normal; font-size: 15px; text-align: right; }
+  .calib .counts { margin-top: 18px; color: var(--muted); font-size: 15px; max-width: 64ch; }
+
+  /* ---- bottom: timeline + script ---- */
+  .bottom { display: grid; grid-template-columns: minmax(0, 1fr) 420px; gap: 28px; margin-top: 30px; }
+  @media (max-width: 960px) { .bottom { grid-template-columns: minmax(0, 1fr); } }
+  .log ol { list-style: none; margin: 0; padding: 0; max-height: 330px; overflow: auto; }
+  .log li { display: grid; grid-template-columns: 64px 70px minmax(0, 1fr); gap: 10px; padding: 7px 0; border-top: 1px solid var(--rule); font-size: 15px; }
+  .log li time { color: var(--faint); }
+  .log li .kind { font-size: 13px; font-weight: 600; }
+  .kind.crdt { color: var(--merge); } .kind.raft { color: var(--vote); } .kind.app { color: var(--ink); } .kind.sim { color: var(--behind); }
+  .log .empty { color: var(--faint); font-size: 15px; padding-top: 8px; }
+  .script ol { margin: 0; padding-left: 22px; }
+  .script li { margin-bottom: 12px; font-size: 15px; max-width: 52ch; }
+  .script li b { display: block; font-weight: 600; }
+  .script .why { color: var(--muted); }
+  .offline { margin-top: 24px; font-size: 16px; color: var(--muted); }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <span class="brand">meshsync</span>
+    <span class="tagline">Face calibration that spreads across a mesh of boards. No server, no internet.</span>
+    <span class="link" id="link"><i></i><span id="link-text">Not connected</span></span>
+  </header>
+
+  <div class="top">
+    <section class="board" aria-label="What every hub holds">
+      <h2>What every hub holds right now</h2>
+      <div class="grid" id="grid"></div>
+      <p class="verdict" id="verdict">Waiting for the desktop app.</p>
+    </section>
+    <section class="map" aria-label="Radio links">
+      <h2>Who hears whom</h2>
+      <svg id="map" viewBox="0 0 300 260" role="img" aria-label="Hubs and radio links"></svg>
+      <p id="map-note">Boards talk directly over radio (ESP-NOW). A line means the two hear each other.</p>
+    </section>
+  </div>
+
+  <div class="middle">
+    <section class="you" aria-label="You">
+      <h2 id="you-title">You</h2>
+      <img class="camera" id="camera" alt="Camera preview from the desktop app">
+      <p class="status" id="status">Start app/handsfree.py</p>
+      <p class="face" id="face"></p>
+      <div class="hold"><b id="hold"></b></div>
+      <div class="controls">
+        <button class="btn" data-cmd="pause" id="pause">Pause</button>
+        <button class="btn" data-cmd="recalibrate 3">Recalibrate (3 dots)</button>
+        <button class="btn" data-cmd="recalibrate 9">Recalibrate (9 dots)</button>
+        <button class="btn" data-cmd="gestures">Redo gestures</button>
+        <button class="btn" data-cmd="newuser">New user</button>
+        <button class="btn danger" id="delete">Delete my data</button>
+      </div>
+      <p class="seglabel">Pointer model</p>
+      <div class="segmented" id="pointer">
+        <button data-cmd="pointer ridge" aria-pressed="false">Shared sums<br>(CRDT)</button>
+        <button data-cmd="pointer mlp" aria-pressed="false">Voted network<br>(Raft)</button>
+        <button data-cmd="pointer auto" aria-pressed="false">Network when<br>ready</button>
+      </div>
+    </section>
+
+    <section class="calib" aria-label="Calibration">
+      <h2>Calibration</h2>
+      <p class="sentence empty" id="ready">After calibrating in the app, this shows how fast the pointer was ready and how much other people's shared calibration helped.</p>
+      <div class="bars" id="bars" hidden>
+        <span class="barhead">Pointer error in the accuracy check (shorter is better)</span>
+        <span>With shared calibration</span><i><b id="bar-shared" style="background: var(--merge)"></b></i><em id="val-shared"></em>
+        <span>Your samples only</span><i><b id="bar-own" style="background: var(--faint)"></b></i><em id="val-own"></em>
+      </div>
+      <p class="counts" id="counts"></p>
+    </section>
+  </div>
+
+  <div class="bottom">
+    <section class="log" aria-label="What just happened">
+      <h2>What just happened</h2>
+      <ol id="log"></ol>
+      <p class="empty" id="log-empty">Events from the hubs and the app appear here, newest first.</p>
+    </section>
+    <section class="script" aria-label="Demo steps">
+      <h2>Show the distributed part in three steps</h2>
+      <ol>
+        <li><b>Cut off one hub.</b> <span class="why">Gesture data still flows between the others, and the cut-off hub keeps working with what it has. The pointer model only gets new versions where a majority of hubs can vote; the lone hub waits.</span></li>
+        <li><b>Reconnect it.</b> <span class="why">It catches up: same gesture color, newest model version. Nothing was lost or overwritten.</span></li>
+        <li><b>Delete my data.</b> <span class="why">The deletion reaches every hub, even one that was cut off when it happened. The network can't forget one person, so it retrains without them.</span></li>
+      </ol>
+    </section>
+  </div>
+  <p class="offline" id="offline" hidden>The desktop app isn't running. Start it from the repo folder:
+    app/.venv/bin/python app/handsfree.py --sim --new-user --calibrate</p>
+</main>
+<script type="module" src="dashboard.js"></script>
+</body>
+</html>

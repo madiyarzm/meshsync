@@ -546,6 +546,9 @@ static void mesh_step(TickType_t wait) {
         }
         have_packet = xQueueReceive(radio_queue, &packet, 0) == pdTRUE;
     }
+    if (round_engine != nullptr) {
+        sync_engine->set_model_version(uint16_t(round_engine->model_round()));  // announced in heartbeats
+    }
     sync_engine->tick(now);
     if (round_engine != nullptr) {
         round_engine->tick(now);  // Raft, and a bounded slice of local training
