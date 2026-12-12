@@ -316,7 +316,7 @@ class EndToEndTest(unittest.TestCase):
 
     def test_not_calibrated_never_clicks(self):
         mouse = FakeMouse()
-        tracker = core.Tracker(self.hub, mouse, WIDTH, HEIGHT)
+        tracker = core.Tracker(self.hub, mouse, WIDTH, HEIGHT, pointer_model='ridge')
         self.frames(tracker, (500, 500), core.SMILE, 30, 0)
         self.assertEqual(tracker.status, 'not calibrated')
         self.assertEqual(mouse.clicks, [])
@@ -325,7 +325,7 @@ class EndToEndTest(unittest.TestCase):
     def test_point_click_pause(self):
         self.calibrate()
         mouse = FakeMouse()
-        tracker = core.Tracker(self.hub, mouse, WIDTH, HEIGHT)
+        tracker = core.Tracker(self.hub, mouse, WIDTH, HEIGHT, pointer_model='ridge')
         target = (300, 700)
         expected = (0.3 * (WIDTH - 1), 0.7 * (HEIGHT - 1))
         t = self.frames(tracker, target, core.NEUTRAL, 45, 0)
@@ -363,7 +363,7 @@ class EndToEndTest(unittest.TestCase):
     def test_hands_on_mouse_wins(self):
         self.calibrate()
         mouse = FakeMouse()
-        tracker = core.Tracker(self.hub, mouse, WIDTH, HEIGHT)
+        tracker = core.Tracker(self.hub, mouse, WIDTH, HEIGHT, pointer_model='ridge')
         t = self.frames(tracker, (500, 500), core.NEUTRAL, 20, 0)
         mouse.position = (50, 50)          # the person grabbed the trackpad
         t = self.frames(tracker, (500, 500), core.SMILE, 30, t)
@@ -374,10 +374,57 @@ class EndToEndTest(unittest.TestCase):
         self.assertIn(tracker.status, ('tracking', 'fine'))
         self.assertNotEqual(mouse.position, (50, 50))
 
+    def relative_frames(self, tracker, start, step, label, count, t, jitter=0.0):
+        x, y = start
+        for _ in range(count):
+            x, y = x + step[0], y + step[1]
+            track = (x + self.rng.uniform(-jitter, jitter), y + self.rng.uniform(-jitter, jitter))
+            tracker.frame(pointer_for(500, 500, self.rng), gesture_for(label, self.rng), t, track)
+            t += FRAME_MS
+        return (x, y), t
+
+    def test_relative_pointing_needs_no_pointer_calibration(self):
+        mouse = FakeMouse()
+        mouse.position = (300, 450)
+        tracker = core.Tracker(self.hub, mouse, WIDTH, HEIGHT, pointer_model='relative')
+        head, t = self.relative_frames(tracker, (320, 240), (0, 0), core.NEUTRAL, 30, 0, jitter=0.1)
+        self.assertEqual(tracker.status, 'tracking')
+        still = mouse.position
+        print(f'\n  relative, holding still with sensor jitter: cursor at {still[0]:.0f},{still[1]:.0f} (started 300,450)')
+        self.assertLess(math.hypot(still[0] - 300, still[1] - 450), 10)
+        head, t = self.relative_frames(tracker, head, (3, 0), core.NEUTRAL, 10, t)    # head turns right, quickly
+        head, t = self.relative_frames(tracker, head, (0, 0), core.NEUTRAL, 10, t)
+        fast = mouse.position[0] - still[0]
+        print(f'  head moved 30 camera px right quickly: cursor moved {fast:.0f} px')
+        self.assertGreater(fast, 150)
+        before = mouse.position[0]
+        head, t = self.relative_frames(tracker, head, (0.5, 0), core.NEUTRAL, 20, t)  # the same kind of move, slowly
+        head, t = self.relative_frames(tracker, head, (0, 0), core.NEUTRAL, 10, t)
+        slow = mouse.position[0] - before
+        print(f'  head moved 10 camera px slowly: cursor moved {slow:.0f} px '
+              f'({slow / 10:.1f} px per camera px, vs {fast / 30:.1f} when fast: slow moves stay precise)')
+        self.assertGreater(slow, 0)
+        self.assertLess(slow / 10, fast / 30)
+
+    def test_relative_click_lands_where_aimed(self):
+        self.calibrate(dots=3, per_dot=5)  # gestures are needed for clicks; pointer calibration isn't
+        mouse = FakeMouse()
+        mouse.position = (720, 450)
+        tracker = core.Tracker(self.hub, mouse, WIDTH, HEIGHT, pointer_model='relative')
+        head, t = self.relative_frames(tracker, (320, 240), (0, 0), core.NEUTRAL, 20, 0)
+        aimed = mouse.position
+        head, t = self.relative_frames(tracker, head, (1.5, 0), core.SMILE, 18, t)  # head drifts while smiling
+        head, t = self.relative_frames(tracker, head, (0, 0), core.NEUTRAL, 8, t)
+        self.assertEqual(len(mouse.clicks), 1)
+        error = math.hypot(mouse.clicks[0][1] - aimed[0], mouse.clicks[0][2] - aimed[1])
+        print(f'\n  relative click {error:.0f} px from where the cursor was aimed (head drifted 27 camera px)')
+        self.assertLess(error, 15)
+        self.assertLess(math.hypot(mouse.position[0] - aimed[0], mouse.position[1] - aimed[1]), 15)  # stays there
+
     def test_fine_mode_slows_small_movements(self):
         self.calibrate()
         mouse = FakeMouse()
-        tracker = core.Tracker(self.hub, mouse, WIDTH, HEIGHT)
+        tracker = core.Tracker(self.hub, mouse, WIDTH, HEIGHT, pointer_model='ridge')
         t = self.frames(tracker, (500, 500), core.NEUTRAL, 45, 0)
         self.assertEqual(tracker.status, 'fine')                    # settled: fine mode
         before = mouse.position
@@ -392,7 +439,7 @@ class EndToEndTest(unittest.TestCase):
     def test_drag_right_click_and_scroll(self):
         self.calibrate()
         mouse = FakeMouse()
-        tracker = core.Tracker(self.hub, mouse, WIDTH, HEIGHT)
+        tracker = core.Tracker(self.hub, mouse, WIDTH, HEIGHT, pointer_model='ridge')
         t = self.frames(tracker, (200, 200), core.NEUTRAL, 30, 0)
         t = self.frames(tracker, (200, 200), core.SMILE, 40, t)     # long smile: grab
         t = self.frames(tracker, (200, 200), core.NEUTRAL, 8, t)
@@ -451,11 +498,11 @@ class EndToEndTest(unittest.TestCase):
         self.calibrate()
         self.hub.request('NEW_USER')
         mouse = FakeMouse()
-        tracker = core.Tracker(self.hub, mouse, WIDTH, HEIGHT)
+        tracker = core.Tracker(self.hub, mouse, WIDTH, HEIGHT, pointer_model='ridge')
         self.frames(tracker, (700, 300), core.NEUTRAL, 45, 0)
         self.assertIn(tracker.status, ('tracking', 'fine'))
         self.hub.request('LAMBDA 0')     # only their own calibration: none
-        tracker = core.Tracker(self.hub, FakeMouse(), WIDTH, HEIGHT)
+        tracker = core.Tracker(self.hub, FakeMouse(), WIDTH, HEIGHT, pointer_model='ridge')
         self.frames(tracker, (700, 300), core.NEUTRAL, 5, 0)
         self.assertEqual(tracker.status, 'not calibrated')
 

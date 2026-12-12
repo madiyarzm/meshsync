@@ -44,9 +44,21 @@ DWELL_RADIUS_PX = 18
 HANDS_OFF_PX = 40          # the real mouse/trackpad moved the cursor this far from where we put it:
 HANDS_OFF_MS = 1500        # someone else is using it, leave the cursor alone this long
 
-# Pointer model: 'ridge' (exact, merged through the CRDT), 'mlp' (Raft + FedAvg rounds), or
-# 'auto' (the MLP when the hub has one ready, otherwise ridge).
-POINTER_MODEL = 'ridge'
+# Pointer: 'relative' moves the cursor by how much your head moves, like a mouse (the method
+# Google's Project Gameface uses; no pointer calibration needed). The calibrated absolute models
+# put the cursor where the head points: 'ridge' (exact shared sums, CRDT), 'mlp' (network trained
+# in Raft-coordinated rounds), 'auto' (the network when ready, else ridge). Absolute pointing
+# measured 13-20% of the screen off in our tests: head angles jitter and drift with posture.
+POINTER_MODEL = 'relative'
+
+# Relative pointing (head movement -> cursor movement)
+RELATIVE_LANDMARK = 8      # MediaPipe point between the eyebrows (Gameface's default: steadier than the iris)
+RELATIVE_SPEED = 12        # cursor points per camera pixel of head movement (higher = less head turning)
+RELATIVE_SMOOTHING = 1.0   # One Euro cutoff in Hz: lower = steadier but laggier
+RELATIVE_DEADZONE = 0.12   # camera pixels per frame ignored (sensor jitter when holding still)
+ACCEL_SHIFT = 10.0         # acceleration curve (Gameface's, per 30 Hz frame): slow moves are scaled
+ACCEL_SLOPE = 0.15         # down for precision (~0.2x), fast moves up to ACCEL_MAX for reach
+ACCEL_MAX = 1.2
 
 # --output ble: the hub is a Bluetooth mouse, which can only say "move by (dx, dy)". The computer
 # then applies its own pointer acceleration, so the cursor drifts from where the app thinks it is.

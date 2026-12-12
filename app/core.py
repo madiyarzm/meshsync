@@ -491,11 +491,15 @@ class Tracker:
         self.gesture = None        # (label, probability x1000) of the last frame
         self.hub_ms = 0.0          # round trip of this frame's requests
         self.ridge_counts = (0, 0)  # pointer samples in the ridge model: yours, shared by others
+        self.relative_x = OneEuro(RELATIVE_SMOOTHING, 0.05)  # forehead point, camera pixels
+        self.relative_y = OneEuro(RELATIVE_SMOOTHING, 0.05)
+        self.relative_previous = None
         self.log = []              # actions taken: (ms, action, x, y)
 
     # --- one frame ---------------------------------------------------------------------
 
-    def frame(self, pointer, gesture, now_ms):
+    def frame(self, pointer, gesture, now_ms, track=None):
+        """track: (x, y) of the forehead point in the mirrored camera image, for relative pointing."""
         if pointer is None or gesture is None:
             self.status = 'no face'
             self.gesture = None
@@ -504,12 +508,14 @@ class Tracker:
             self.frozen = None
             self.filter_x.reset()
             self.filter_y.reset()
+            self.relative_previous = None  # don't jump when the face comes back
             self.fine = False
             return
+        relative = self.pointer_model == 'relative'
         point, label, probability = self._ask_hub(pointer, gesture)
         self.gesture = (label, probability) if label is not None else None
 
-        if point is not None:
+        if point is not None and not relative:
             x = min(max(point[0] / 1000, 0.0), 1.0) * (self.width - 1)
             y = min(max(point[1] / 1000, 0.0), 1.0) * (self.height - 1)
             previous = self.absolute
@@ -518,6 +524,11 @@ class Tracker:
 
         actions = self.actions.update(label, probability, now_ms)
         hold = self.actions.hold_state(now_ms)
+        if relative and track is not None:
+            # Movement doesn't count while a face is held (aiming a click) or while scrolling/paused.
+            still = hold is not None or self.actions.scrolling or self.actions.paused
+            self._relative(track, now_ms, apply=not still)
+            point = self.cursor
         if hold is not None and hold[0] in ('click', 'drop', 'right', 'pause', 'scroll') and self.frozen is None \
                 and self.cursor is not None:
             self.frozen = self._position_before(now_ms - FREEZE_BACK_MS)
@@ -539,6 +550,8 @@ class Tracker:
             self.status = 'hands on mouse'
             for action in self.actions.release_all():
                 self._do(action, now_ms)
+            if relative:
+                self.cursor = tuple(self.mouse.position)  # carry on from where the real mouse left it
             return
         self.status = ('scrolling' if self.actions.scrolling else 'dragging' if self.actions.dragging
                        else 'fine' if self.fine else 'tracking')
@@ -546,9 +559,38 @@ class Tracker:
             if self.frozen is not None:
                 self._move(self.frozen)
             return
+        if relative and self.frozen is not None:
+            self.cursor = self.frozen  # after a click, stay where it happened
         self.frozen = None
         self._move(self.cursor)
         self._dwell(self.cursor, now_ms)
+
+    def _relative(self, track, now_ms, apply):
+        """Head movement -> cursor movement: smoothed forehead point, frame-to-frame change, speed and
+        an acceleration curve (as in Google's Project Gameface)."""
+        t = now_ms / 1000
+        self.relative_x.min_cutoff = self.relative_y.min_cutoff = RELATIVE_SMOOTHING
+        fx, fy = self.relative_x.filter(track[0], t), self.relative_y.filter(track[1], t)
+        previous = self.relative_previous
+        self.relative_previous = (fx, fy)
+        if self.cursor is None:
+            self.cursor = tuple(self.mouse.position)  # start where the cursor already is
+        if previous is None or not apply:
+            return
+        dx = self._ballistics(fx - previous[0])
+        dy = self._ballistics(fy - previous[1])
+        self.cursor = (min(max(self.cursor[0] + dx, 0), self.width - 1),
+                       min(max(self.cursor[1] + dy, 0), self.height - 1))
+        self.history.append((now_ms, self.cursor[0], self.cursor[1]))
+        while self.history and now_ms - self.history[0][0] > 1000:
+            self.history.pop(0)
+
+    @staticmethod
+    def _ballistics(change):
+        if abs(change) < RELATIVE_DEADZONE:
+            return 0.0
+        velocity = change * RELATIVE_SPEED
+        return velocity * ACCEL_MAX / (1 + math.exp(-ACCEL_SLOPE * (abs(velocity) - ACCEL_SHIFT)))
 
     def _ask_hub(self, pointer, gesture):
         """All requests go out before any reply is awaited: one round trip per frame."""
@@ -579,7 +621,9 @@ class Tracker:
         self.hub_ms = (time.perf_counter() - started) * 1000
         point = answers.get('mlp') or answers.get('ridge')
         self.pointer_used = 'mlp' if 'mlp' in answers else ('ridge' if 'ridge' in answers else '-')
-        if point is None:
+        if self.pointer_model == 'relative':
+            self.pointer_used = 'relative'
+        elif point is None:
             code = errors[0] if errors else 'NOT_READY'
             self.status = 'not calibrated' if code == 'NOT_READY' else 'hub error ' + code
         return point, label, probability

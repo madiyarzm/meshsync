@@ -454,6 +454,7 @@ class Worker:
         self.log_rows = [] if args.log else None
         self.raft = None
         self.preview = None             # latest camera image for the UI: (base64 PNG, face found)
+        self.track = None               # forehead point in the mirrored camera image (relative pointing)
         self.preview_at = 0
         self.requests = []              # from the panel's buttons: 'pause', 'recalibrate'
         self.accuracy = None            # result of the last accuracy check
@@ -534,8 +535,12 @@ class Worker:
                                                   timestamp)
         self.frames += 1
         pointer, gesture = None, None
+        self.track = None
         face = core.largest_face(result.face_landmarks)
         if face >= 0 and result.face_blendshapes and result.facial_transformation_matrixes:
+            spot = result.face_landmarks[face][core.RELATIVE_LANDMARK]
+            height, width = image.shape[:2]
+            self.track = ((1 - spot.x) * width, spot.y * height)  # mirrored: head right = cursor right
             scores = {c.category_name: c.score for c in result.face_blendshapes[face]}
             matrix = [list(row) for row in result.facial_transformation_matrixes[face]]
             height, width = image.shape[:2]
@@ -553,7 +558,7 @@ class Worker:
 
     # --- the page (dashboard) ------------------------------------------------------------
 
-    STICKY = ('READY', 'ACCURACY', 'COUNTS')  # repeated to a page that connects later (or reloads)
+    STICKY = ('READY', 'ACCURACY', 'COUNTS', 'SETTINGS')  # repeated to a page that connects later (or reloads)
 
     def _app(self, line):
         if line.split(' ', 1)[0] in self.STICKY:
@@ -579,7 +584,8 @@ class Worker:
     def _on_command(self, text):
         """From the page's buttons (reading thread): only queue known commands; the worker runs them."""
         words = text.strip().split()
-        known = {'pause': 1, 'recalibrate': 2, 'gestures': 1, 'newuser': 1, 'delete': 1, 'pointer': 2, 'isolate': 3}
+        known = {'pause': 1, 'recalibrate': 2, 'gestures': 1, 'newuser': 1, 'delete': 1, 'pointer': 2, 'isolate': 3,
+                 'set': 3}
         if words and words[0] in known and len(words) == known[words[0]]:
             self.requests.append(' '.join(words))
 
@@ -770,14 +776,45 @@ class Worker:
                 removed, counter = self.hub.request(f'DELETE_USER {self.user}')
                 self._log(f'deleted {core.user_name(self.user)}\'s data: {removed} calibration slots here; '
                           'the deletion spreads to every hub, and the pointer network retrains without them')
-            elif command == 'pointer' and words[1] in ('ridge', 'mlp', 'auto'):
+            elif command == 'pointer' and words[1] in ('relative', 'ridge', 'mlp', 'auto'):
                 self.tracker.pointer_model = words[1]
-                self._log({'ridge': 'pointer: exact shared sums (CRDT)', 'mlp': 'pointer: federated network (Raft)',
-                           'auto': 'pointer: federated network when ready, else exact sums'}[words[1]])
+                self.tracker.cursor = None
+                self.tracker.relative_previous = None
+                self._log({'relative': 'pointer: relative (head movement moves the cursor)',
+                           'ridge': 'pointer: absolute, from shared calibration sums (CRDT)',
+                           'mlp': 'pointer: absolute, from the network the hubs voted on (Raft)',
+                           'auto': 'pointer: absolute, the voted network when ready, else shared sums'}[words[1]])
+            elif command == 'set':
+                self._set(words[1], words[2])
             elif command == 'isolate' and self.sim:
                 letter, on = words[1].upper()[:1], words[2] == '1'
                 self.hub.post(f'SIM ISOLATE {letter} {1 if on else 0}')
                 self._log(f'simulation: hub {letter} {"cut off from the others" if on else "back in range"}')
+
+    SETTINGS = {  # name on the page -> (settings.py name, lowest, highest)
+        'speed': ('RELATIVE_SPEED', 2, 40),
+        'smoothing': ('RELATIVE_SMOOTHING', 0.2, 5),
+        'hold': ('CLICK_HOLD_MS', 150, 1000),
+    }
+
+    def _set(self, name, text):
+        try:
+            value = float(text)
+        except ValueError:
+            return
+        if name == 'shared':  # weight of other people's calibration, x1000, on the hub
+            self.shared = int(max(0, min(2000, value)))
+            self.hub.request(f'LAMBDA {self.shared}')
+        elif name in self.SETTINGS:
+            key, low, high = self.SETTINGS[name]
+            value = max(low, min(high, value))
+            setattr(core, key, int(value) if key.endswith('_MS') else value)
+        else:
+            return
+        self._send_settings()
+
+    def _send_settings(self):
+        self._app(f'SETTINGS {core.RELATIVE_SPEED:g} {core.RELATIVE_SMOOTHING:g} {core.CLICK_HOLD_MS} {self.shared}')
 
     # --- tracking ----------------------------------------------------------------------
 
@@ -808,7 +845,7 @@ class Worker:
             self._handle_requests()
             pointer, gesture, taken, timing = self.next_frame()
             tracker = self.tracker
-            tracker.frame(pointer, gesture, taken)
+            tracker.frame(pointer, gesture, taken, self.track)
             total = (time.perf_counter() - timing['read_done']) * 1000
             row = (taken, round(timing['camera_wait_ms'], 2), round(timing['mediapipe_ms'], 2),
                    round(tracker.hub_ms, 2) if pointer is not None else 0, round(total, 2), tracker.status,
@@ -899,7 +936,9 @@ class Ui:
         panel.resizable(False, False)
         panel.protocol('WM_DELETE_WINDOW', self.worker.stop.set)  # closing the panel quits
         panel.geometry(f'+{self.size[0] - PREVIEW_SIZE[0] - 40}+40')
-        self.preview_label = tk.Label(panel, bg='#15222c', width=PREVIEW_SIZE[0], height=PREVIEW_SIZE[1])
+        # A blank image of the right size: without one, Tk sizes a Label in text units (a huge box).
+        self.images['blank'] = tk.PhotoImage(width=PREVIEW_SIZE[0], height=PREVIEW_SIZE[1])
+        self.preview_label = tk.Label(panel, bg='#15222c', image=self.images['blank'], borderwidth=0)
         self.preview_label.pack(padx=10, pady=(10, 6))
         self.status_label = tk.Label(panel, text='Starting', font=('Helvetica', 15, 'bold'), bg='#f4f6f8',
                                      fg='#15222c', wraplength=PREVIEW_SIZE[0], justify='left', anchor='w')
@@ -917,7 +956,7 @@ class Ui:
 
     def _status_text(self, status):
         return {
-            'tracking': ('Following your nose', '#2f6fd6'),
+            'tracking': ('Following your head', '#2f6fd6'),
             'fine': ('Fine mode: slow, for small targets', '#2f6fd6'),
             'dragging': ('Dragging: smile again to drop', '#e07b1a'),
             'scrolling': ('Scrolling: tilt your head', '#d0507a'),
@@ -1024,7 +1063,8 @@ class Ui:
         if kind == 'howto':
             self._draw_howto(ui)
             return
-        title_y = height * 0.18 if kind in ('face', 'result') else 60
+        # Dots sit at 10%, 50% and 90% of the screen: text and camera go in the gap between rows.
+        title_y = height * 0.18 if kind in ('face', 'result') else height * 0.2
         c.create_text(width / 2, title_y, text=ui.get('text', ''), font=('Helvetica', 28, 'bold'), fill='#1d2733')
         sub = ui.get('sub', '')
         if not ui.get('face'):
@@ -1042,10 +1082,9 @@ class Ui:
                 self.images['calibration_big'] = big
                 c.create_image(width / 2, height * 0.55, image=big)
             else:
-                c.create_image(width * 0.3, height * 0.72, image=image)
-                c.create_text(width * 0.3, height * 0.72 + PREVIEW_SIZE[1] / 2 + 14,
-                              text='blue dot = your nose: the cursor follows it', font=('Helvetica', 13),
-                              fill='#5b6675')
+                small = image.subsample(2, 2)  # half size: it must not touch the middle dot
+                self.images['calibration_small'] = small
+                c.create_image(width / 2, height * 0.2 + 70 + PREVIEW_SIZE[1] / 4, image=small)
         if kind in ('dot', 'check'):
             x = ui['target'][0] / 1000 * (width - 1)
             y = ui['target'][1] / 1000 * (height - 1)
@@ -1143,15 +1182,20 @@ def connect(args):
     return hub, user
 
 
-def missing_calibration(hub):
+def missing_calibration(hub, absolute=True):
     """What this hub can't do yet for this user (counting everyone's shared calibration)."""
     missing = []
     try:
+        if not absolute:
+            raise core.HubError('SKIP')  # relative pointing needs no pointer calibration
         hub.request('PREDICT gaze ' + ' '.join(['0'] * 12))  # any valid numbers: is there a model?
     except core.HubError as error:
-        if error.code != 'NOT_READY':
+        if error.code == 'SKIP':
+            pass
+        elif error.code != 'NOT_READY':
             raise
-        missing.append('pointer')
+        else:
+            missing.append('pointer')
     counts = [int(v) for v in hub.request('COUNTS gest_blend')[1:]]
     classes = len(core.GESTURES)
     if any(counts[c] + counts[classes + c] == 0 for c in range(classes)):
@@ -1199,8 +1243,9 @@ def main():
                         help='calibrate first (default: only what the hub has no calibration for)')
     parser.add_argument('--dots', type=int, default=core.POINTER_DOTS, choices=[3, 5, 9],
                         help='pointer calibration dots (default %(default)s)')
-    parser.add_argument('--pointer', default=core.POINTER_MODEL, choices=['ridge', 'mlp', 'auto'],
-                        help='pointer model: exact ridge (CRDT), federated MLP (Raft rounds), or auto')
+    parser.add_argument('--pointer', default=core.POINTER_MODEL, choices=['relative', 'ridge', 'mlp', 'auto'],
+                        help='relative (head movement moves the cursor; default), or an absolute model: '
+                             'ridge (shared sums, CRDT), mlp (voted network, Raft), auto')
     parser.add_argument('--shared', type=int, default=1000,
                         help="weight of other people's calibration x1000 (default 1000; 0 = only yours)")
     parser.add_argument('--camera', default='auto',
@@ -1229,8 +1274,12 @@ def main():
     screen = (root.winfo_screenwidth(), root.winfo_screenheight())
 
     hub, user = connect(args)
-    calibrate = {'all': ['pointer', 'gestures'], 'pointer': ['pointer'], 'gestures': ['gestures'],
-                 None: missing_calibration(hub)}[args.calibrate]
+    absolute = args.pointer != 'relative'
+    calibrate = {'all': ['pointer', 'gestures'] if absolute else ['gestures'], 'pointer': ['pointer'],
+                 'gestures': ['gestures'], None: missing_calibration(hub, absolute)}[args.calibrate]
+    if not absolute and args.calibrate == 'all':
+        print('relative pointing needs no pointer calibration: calibrating the five faces only '
+              '(use --calibrate pointer for the absolute models)')
     if args.calibrate is None and calibrate:
         print('this hub has no', ' or '.join(calibrate), 'calibration yet: calibrating first')
 
@@ -1257,6 +1306,7 @@ def main():
     worker = Worker(hub, mouse, screen, args, calibrate, dashboard, user)
     worker.hub_letter = Dashboard.hello_lines[0].split()[3]
     worker._hello()
+    worker._send_settings()
     thread = threading.Thread(target=worker.run, daemon=True)
     thread.start()
     Ui(worker, mouse, root)
