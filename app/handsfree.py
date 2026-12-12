@@ -372,6 +372,14 @@ class _QuietHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-cache')  # always the current page, never a stale copy
         super().end_headers()
 
+    def do_GET(self):
+        if self.path in ('/', '/?app'):  # with the desktop app running, its dashboard is the start page
+            self.send_response(302)
+            self.send_header('Location', '/dashboard.html')
+            self.end_headers()
+            return
+        super().do_GET()
+
 
 # ======================================================================================
 # Choosing the camera
@@ -1320,7 +1328,7 @@ def main():
         mouse = RealMouse()
     dashboard = None if args.no_dashboard else Dashboard()
     if dashboard is not None and dashboard.ok:
-        print(f'dashboard: http://localhost:{PAGE_PORT}/dashboard.html')
+        print(f'dashboard: http://localhost:{PAGE_PORT}')
 
     worker = Worker(hub, mouse, screen, args, calibrate, dashboard, user)
     worker.hub_letter = Dashboard.hello_lines[0].split()[3]
