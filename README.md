@@ -7,6 +7,8 @@ and no video ever leaves the laptop.
 
 [![Demo video: the dashboard while hub C is cut off, plus controlling apps by face](media/demo_dashboard.jpg)](media/meshsync_demo.mp4)
 
+Check out the video in media -> meshsync_demo.mp4
+
 ## How it works
 
 - **Laptop:** MediaPipe turns each webcam frame into 24 numbers (12 for gestures, 12 for head
