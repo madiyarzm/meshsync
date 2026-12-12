@@ -169,9 +169,9 @@
       <div class="slider"><label for="smoothing">Smoothing</label><output id="smoothing-out"></output>
         <input type="range" id="smoothing" min="0.2" max="5" step="0.1" data-set="smoothing">
         <span class="hint">Lower is steadier but follows more slowly.</span></div>
-      <div class="slider"><label for="hold-ms">Smile to click</label><output id="hold-ms-out"></output>
+      <div class="slider"><label for="hold-ms">Smile to double-click</label><output id="hold-ms-out"></output>
         <input type="range" id="hold-ms" min="150" max="1000" step="50" data-set="hold">
-        <span class="hint">How long to hold a smile before letting go clicks.</span></div>
+        <span class="hint">How long to hold a smile before letting go double-clicks.</span></div>
       <div class="slider"><label for="shared">Use other people's calibration</label><output id="shared-out"></output>
         <input type="range" id="shared" min="0" max="2000" step="100" data-set="shared">
         <span class="hint">0 uses only your samples. 1 counts everyone's samples as much as yours.</span></div>
@@ -263,7 +263,8 @@
       <summary>How the cursor works</summary>
       <div class="body">
         <p>By default the cursor follows head movement: the point between your eyebrows is tracked, smoothed, and its movement is scaled, with slow movements scaled less so small targets are easy. This is how Google's Project Gameface works.</p>
-        <p>Faces do the clicking: smile and relax to click, hold the smile to drag, wink to right-click, open your mouth and tilt to scroll, raise your eyebrows to pause.</p>
+        <p>Faces do the clicking: wink your left eye to click, your right eye to right-click; smile and relax to double-click (opens apps and files), hold the smile to drag; open your mouth and tilt your head to scroll; raise your eyebrows for a second to pause.</p>
+        <p>The hub's learned model recognizes the faces from your calibration. Which eye winks, and whether the jaw is open, are also read straight from the face scores, so a normal blink (both eyes) never clicks.</p>
       </div>
     </details>
   </aside>

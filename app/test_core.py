@@ -24,14 +24,16 @@ class FakeMouse:
     def __init__(self):
         self.position = (0, 0)
         self.clicks = []     # (button, x, y)
+        self.counts = []     # 1 = click, 2 = double click
         self.pressed = []    # ('press'|'release', button, x, y)
         self.scrolled = 0
 
     def _where(self):
         return tuple(round(v) for v in self.position)
 
-    def click(self, button='left'):
+    def click(self, button='left', count=1):
         self.clicks.append((button, *self._where()))
+        self.counts.append(count)
 
     def press(self, button='left'):
         self.pressed.append(('press', button, *self._where()))
@@ -60,8 +62,10 @@ def gesture_for(label, rng):
         blend[3:5] = [0, 0]
     if label == core.SMILE:
         blend[5:9] = [850, 830, 400, 380]
-    if label == core.WINK:
-        blend[10] = 900                                           # one eye closed
+    if label in (core.WINK, core.WINK_LEFT):
+        blend[10] = 900                                           # left eye closed
+    if label == core.WINK_RIGHT:
+        blend[11] = 900                                           # right eye closed
     if label == core.MOUTH:
         blend[9] = 750                                            # jaw open
     return [core.clamp_feature(v + rng.gauss(0, 25)) for v in blend]
@@ -107,9 +111,9 @@ class GestureActionsTest(unittest.TestCase):
         out, _ = self.smile_then_relax(core.GestureActions(), 6, 0)  # ~200 ms, like a passing smile
         self.assertEqual(out, [])
 
-    def test_held_then_relaxed_smile_clicks_once(self):
+    def test_held_then_relaxed_smile_double_clicks_once(self):
         out, _ = self.smile_then_relax(core.GestureActions(), 18, 0)  # ~600 ms
-        self.assertEqual(out, ['click'])
+        self.assertEqual(out, ['double_click'])
 
     def test_long_smile_drags_and_next_smile_drops(self):
         a = core.GestureActions()
@@ -133,7 +137,7 @@ class GestureActionsTest(unittest.TestCase):
             out += a.update(core.NEUTRAL if i == 5 else core.SMILE, 950, t)
             t += FRAME_MS
         out2, _ = self.run_frames(a, core.NEUTRAL, 8, t)
-        self.assertEqual(out + out2, ['click'])
+        self.assertEqual(out + out2, ['double_click'])
 
     def test_losing_the_face_never_clicks(self):
         a = core.GestureActions()
@@ -145,13 +149,29 @@ class GestureActionsTest(unittest.TestCase):
         a = core.GestureActions()
         out, t = self.smile_then_relax(a, 14, 0)
         out2, t = self.smile_then_relax(a, 14, t)
-        self.assertEqual(out + out2, ['click', 'click'])
+        self.assertEqual(out + out2, ['double_click', 'double_click'])
 
-    def test_wink_right_clicks(self):
+    def test_left_wink_clicks_right_wink_right_clicks(self):
         a = core.GestureActions()
-        out, t = self.run_frames(a, core.WINK, 25, 0)
-        out2, _ = self.run_frames(a, core.NEUTRAL, 5, t)
-        self.assertEqual(out + out2, ['right_click'])
+        out, t = self.run_frames(a, core.WINK_LEFT, 12, 0)    # ~400 ms
+        out2, t = self.run_frames(a, core.NEUTRAL, 20, t)
+        out3, t = self.run_frames(a, core.WINK_RIGHT, 12, t)
+        out4, _ = self.run_frames(a, core.NEUTRAL, 5, t)
+        self.assertEqual(out + out2 + out3 + out4, ['click', 'right_click'])
+        out, _ = self.run_frames(core.GestureActions(), core.WINK_LEFT, 5, 0)  # ~150 ms: a blink's length
+        self.assertEqual(out, [])
+
+    def test_face_scores_decide_wink_side_and_mouth(self):
+        neutral = [20, 10, 10, 100, 100, 30, 30, 10, 10, 40, 60, 60]
+        left = list(neutral); left[10] = 900
+        right = list(neutral); right[11] = 900
+        blink = list(neutral); blink[10] = blink[11] = 900
+        jaw = list(neutral); jaw[9] = 600
+        self.assertEqual(core.refine_face(core.WINK, 900, left)[0], core.WINK_LEFT)
+        self.assertEqual(core.refine_face(core.NEUTRAL, 900, right)[0], core.WINK_RIGHT)  # hub unsure: scores decide
+        self.assertEqual(core.refine_face(core.WINK, 900, blink)[0], core.NEUTRAL)       # both eyes: a blink
+        self.assertEqual(core.refine_face(core.NEUTRAL, 600, jaw)[0], core.MOUTH)
+        self.assertEqual(core.refine_face(core.SMILE, 950, jaw)[0], core.SMILE)          # a sure hub wins
 
     def test_mouth_scrolls_while_open(self):
         a = core.GestureActions()
@@ -455,7 +475,7 @@ class EndToEndTest(unittest.TestCase):
               f'-> {round(0.7 * WIDTH)},{round(0.5 * HEIGHT)})')
         self.assertGreater(end[0] - start[0], 0.4 * WIDTH)
 
-        t = self.frames(tracker, (700, 500), core.WINK, 25, t)      # wink: right click
+        t = self.frames(tracker, (700, 500), core.WINK_RIGHT, 25, t)  # right wink: right click
         t = self.frames(tracker, (700, 500), core.NEUTRAL, 8, t)
         self.assertEqual([c[0] for c in mouse.clicks], ['right'])
 

@@ -8,17 +8,28 @@ slower clicking. Each value says what it trades off.
 # The hub's five gestures (firmware/src/meshstate/meshstate.h). Don't reorder.
 GESTURES = ['Neutral', 'Brows raised', 'Smile', 'Wink', 'Mouth open']
 NEUTRAL, BROWS, SMILE, WINK, MOUTH = 0, 1, 2, 3, 4
+# Which eye winks is read on the laptop from the two eye-closure scores (not a hub class).
+WINK_LEFT, WINK_RIGHT = 5, 6
+FACE_NAMES = GESTURES + ['Left wink', 'Right wink']
 
-# Which gesture does what. Swap these to remap (e.g. ROLE_CLICK = WINK if smiling is hard).
-ROLE_CLICK = SMILE   # hold, then relax: left click.  Hold longer: grab (drag) until the next one.
-ROLE_RIGHT = WINK    # hold: right click
-ROLE_SCROLL = MOUTH  # hold: scroll mode while it stays open; tilt the head up/down to scroll
-ROLE_PAUSE = BROWS   # hold: pause / resume (talk, eat, think without clicking anything)
+# Which face does what. Swap these to remap.
+ROLE_CLICK = WINK_LEFT    # hold: left click
+ROLE_RIGHT = WINK_RIGHT   # hold: right click
+ROLE_SMILE = SMILE        # hold, then relax: SMILE_ACTION.  Hold longer: grab (drag) until the next smile.
+SMILE_ACTION = 'double_click'  # opens apps and files; or 'click'
+ROLE_SCROLL = MOUTH       # hold: scroll mode while it stays open; tilt the head up/down to scroll
+ROLE_PAUSE = BROWS        # hold: pause / resume (talk, eat, think without clicking anything)
 
-CLICK_HOLD_MS = 350        # click face held at least this long, then relaxed: click
-DRAG_HOLD_MS = 1100        # click face held this long: the button stays down (drag) until the next click face
-RIGHT_HOLD_MS = 450        # right-click face held this long
-SCROLL_HOLD_MS = 300       # scroll face held this long before scrolling starts
+WINK_HOLD_MS = 300         # a wink held this long clicks (a normal blink is ~150 ms, and uses both eyes)
+CLICK_HOLD_MS = 350        # smile held at least this long, then relaxed: SMILE_ACTION
+DRAG_HOLD_MS = 1100        # smile held this long: the button stays down (drag) until the next smile
+SCROLL_HOLD_MS = 400       # mouth open this long before scrolling starts (talking opens it briefly)
+
+# Direct checks from the face scores (x1000), used with the hub's prediction:
+WINK_GAP = 350             # one eye at least this much more closed than the other = a wink, not a blink
+WINK_CLOSED = 550          # ...and that eye at least this closed
+WINK_SWAP = False          # True if left and right come out swapped (calibration finds this out)
+MOUTH_JAW = 450            # jaw open at least this much = mouth open, even if the hub isn't sure
 PAUSE_HOLD_MS = 1200       # pause face held this long toggles pause
 MIN_PROBABILITY = 700      # of 1000: below this the hub is "not sure" and nothing happens
 FLICKER_MS = 120           # a held face survives one or two frames of another label
@@ -27,7 +38,8 @@ CLICK_COOLDOWN_MS = 600    # no second click this soon (higher = no double-fires
 # Scrolling: head pitch (the pointer's 2nd number, radians x1000) relative to where scrolling began.
 SCROLL_DEADZONE = 40       # ignore pitch changes smaller than this (about 2.3 degrees)
 SCROLL_GAIN = 0.02         # scroll steps per frame per unit of pitch beyond the dead zone
-SCROLL_MAX_STEPS = 3       # per frame
+SCROLL_MAX_STEPS = 3       # per frame (one step = 10 pixels)
+SCROLL_INVERT = False      # True: tilting the head up scrolls down
 
 # The cursor
 FREEZE_BACK_MS = 120       # when a face starts, the cursor goes back to where it was this long before

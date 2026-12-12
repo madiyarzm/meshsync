@@ -3,7 +3,7 @@
 // firmware/face_app.h) and adds its own (APP ...). Buttons and sliders send short commands back.
 
 const SOCKET_PORT = 8765;
-const GESTURES = ['Neutral', 'Brows raised', 'Smile', 'Wink', 'Mouth open'];
+const GESTURES = ['Neutral', 'Brows raised', 'Smile', 'Wink', 'Mouth open', 'Left wink', 'Right wink'];
 // One color per version, so the same color on two rows means the same data.
 const TOKEN_COLORS = ['#1f8a70', '#3b4cca', '#7a4fb5', '#c2477a', '#2d7fb8', '#5f8a1f', '#b8622d', '#4a5a66'];
 const STATUS_TEXT = {

@@ -71,16 +71,26 @@ COLORS = {
     'paused': '#8a94a3', 'no face': '#d64545', 'not calibrated': '#d64545', 'hands on mouse': '#8a94a3',
     'calibrating': '#2f6fd6', 'starting': '#8a94a3',
 }
-HOLD_COLORS = {'click': '#2e9e5b', 'drop': '#e07b1a', 'right': '#8a4fd6', 'scroll': '#d0507a', 'pause': '#d99a1e'}
+HOLD_COLORS = {'left': '#2e9e5b', 'right': '#8a4fd6', 'smile': '#2d7fb8', 'drop': '#e07b1a', 'scroll': '#d0507a',
+               'pause': '#d99a1e'}
 HOWTO = [  # (role, how, what) for the cheat sheet; roles match core.GestureActions.hold_state()
-    ('click', 'Smile, hold, relax', 'left click'),
+    ('left', 'Wink left eye', 'left click'),
+    ('right', 'Wink right eye', 'right click'),
+    ('smile', 'Smile, hold, relax', 'double click (open)'),
     ('drag', 'Smile, hold 1 s', 'grab; next smile drops'),
-    ('right', 'Wink, hold', 'right click'),
     ('scroll', 'Mouth open + tilt head', 'scroll'),
     ('pause', 'Eyebrows up, hold 1 s', 'pause / resume'),
 ]
-FACE_TEXTS = ['Neutral face, look at the screen', 'Raise your eyebrows', 'Smile', 'Wink one eye (keep it closed)',
-              'Open your mouth']
+# Calibration faces: (hub label, what to do, tag). Both winks train the hub's one "wink"; the left
+# one also tells which eye-closure score is your left eye.
+FACE_STEPS = [
+    (0, 'Neutral face, look at the screen', ''),
+    (1, 'Raise your eyebrows', ''),
+    (2, 'Smile', ''),
+    (3, 'Wink your LEFT eye (keep it closed)', 'left'),
+    (3, 'Wink your RIGHT eye (keep it closed)', 'right'),
+    (4, 'Open your mouth', ''),
+]
 
 
 def now_ms():
@@ -105,8 +115,8 @@ class RealMouse:
     def position(self, where):
         self.controller.position = (int(round(where[0])), int(round(where[1])))
 
-    def click(self, button='left'):
-        self.controller.click(self.buttons[button])
+    def click(self, button='left', count=1):
+        self.controller.click(self.buttons[button], count)
 
     def press(self, button='left'):
         self.controller.press(self.buttons[button])
@@ -125,8 +135,8 @@ class DryMouse:
     def _say(self, what):
         print(f'[dry run] {what} at {round(self.position[0])},{round(self.position[1])}')
 
-    def click(self, button='left'):
-        self._say(f'{button} click')
+    def click(self, button='left', count=1):
+        self._say(f'{button} {"double " if count == 2 else ""}click')
 
     def press(self, button='left'):
         self._say(f'{button} button down')
@@ -170,9 +180,10 @@ class BleMouse:
     def _bit(self, button):
         return 1 if button == 'left' else 2
 
-    def click(self, button='left'):
-        self.hub.post(f'MOUSE 0 0 {self.buttons | self._bit(button)} 0')
-        self.hub.post(f'MOUSE 0 0 {self.buttons} 0')
+    def click(self, button='left', count=1):
+        for _ in range(count):
+            self.hub.post(f'MOUSE 0 0 {self.buttons | self._bit(button)} 0')
+            self.hub.post(f'MOUSE 0 0 {self.buttons} 0')
 
     def press(self, button='left'):
         self.buttons |= self._bit(button)
@@ -671,10 +682,18 @@ class Worker:
 
     def _calibrate_gestures(self):
         session = self.hub.request('SESSION gest_blend')[0]
-        steps = [({'kind': 'face', 'text': FACE_TEXTS[label], 'label': label}, label,
-                  core.GESTURE_SETTLE_MS, core.GESTURE_RECORD_MS) for label in range(len(core.GESTURES))]
-        added = self._record(session, steps,
-                             lambda s, label, p, g: f'ADD {s} {label} ' + ' '.join(map(str, g)))
+        steps = [({'kind': 'face', 'text': text, 'label': label}, (label, tag),
+                  core.GESTURE_SETTLE_MS, core.GESTURE_RECORD_MS) for label, text, tag in FACE_STEPS]
+        left_wink = []  # (score 10, score 11) while winking the left eye
+
+        def line(s, value, p, g):
+            if value[1] == 'left':
+                left_wink.append((g[10], g[11]))
+            return f'ADD {s} {value[0]} ' + ' '.join(map(str, g))
+        added = self._record(session, steps, line)
+        if left_wink:
+            core.WINK_SWAP = sum(b for a, b in left_wink) > sum(a for a, b in left_wink)
+            print(f'left eye = face score {"eyeBlinkRight" if core.WINK_SWAP else "eyeBlinkLeft"} for this camera')
         print(f'gesture calibration: {added} samples')
 
     def _check_accuracy(self):
@@ -972,7 +991,7 @@ class Ui:
         text, color = self._status_text(ui.get('status', 'starting'))
         self.status_label.configure(text=text, fg=color)
         gesture = ui.get('gesture')
-        self.face_label.configure(text=f'Face: {core.GESTURES[gesture[0]]} {gesture[1] // 10}%' if gesture else 'Face: -')
+        self.face_label.configure(text=f'Face: {core.FACE_NAMES[gesture[0]]} {gesture[1] // 10}%' if gesture else 'Face: -')
         hold = ui.get('hold')
         c = self.sheet
         c.delete('all')
@@ -981,9 +1000,9 @@ class Ui:
             active = None
             if hold is not None:
                 kind, fraction = hold
-                if kind == role or (role == 'drag' and kind == 'click' and fraction * core.DRAG_HOLD_MS >= core.CLICK_HOLD_MS):
+                if kind == role or (role == 'drag' and kind == 'smile' and fraction * core.DRAG_HOLD_MS >= core.CLICK_HOLD_MS):
                     active = fraction
-                if role == 'click' and kind == 'drop':
+                if role == 'drag' and kind == 'drop':
                     active = fraction
             if role == 'drag' and ui.get('dragging'):
                 active = 1.0
@@ -1036,7 +1055,7 @@ class Ui:
             what, fraction = hold
             c.create_arc(4, 4, s - 4, s - 4, start=90, extent=-359.9 * fraction, style='arc',
                          outline=HOLD_COLORS.get(what, color), width=5)
-            if what == 'click':  # tick where the click point is; past it, letting go clicks
+            if what == 'smile':  # tick where the click point is; past it, letting go double-clicks
                 angle = 90 - 360 * core.CLICK_HOLD_MS / core.DRAG_HOLD_MS
                 r = s / 2 - 4
                 cx = s / 2 + r * math.cos(math.radians(angle))

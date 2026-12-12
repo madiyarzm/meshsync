@@ -218,7 +218,11 @@ class GestureActions:
             return (self._stop_modes() + ['pause']) if self.paused else ['resume']
         if self.paused:
             return []
-        if face == ROLE_CLICK:
+        if face in (ROLE_CLICK, ROLE_RIGHT) and held >= WINK_HOLD_MS and now_ms - self.last_click_ms >= CLICK_COOLDOWN_MS:
+            self.fired = True
+            self.last_click_ms = now_ms
+            return ['click' if face == ROLE_CLICK else 'right_click']
+        if face == ROLE_SMILE:
             if self.dragging and held >= CLICK_HOLD_MS:
                 self.fired = True
                 self.dragging = False
@@ -227,10 +231,6 @@ class GestureActions:
                 self.fired = True
                 self.dragging = True
                 return ['drag_start']
-        if face == ROLE_RIGHT and held >= RIGHT_HOLD_MS and now_ms - self.last_click_ms >= CLICK_COOLDOWN_MS:
-            self.fired = True
-            self.last_click_ms = now_ms
-            return ['right_click']
         if face == ROLE_SCROLL and held >= SCROLL_HOLD_MS and not self.scrolling:
             self.fired = True
             self.scrolling = True
@@ -244,10 +244,10 @@ class GestureActions:
             self.scrolling = False
             actions.append('scroll_end')
         # A click happens when the face is relaxed, not when the face is lost (looked away).
-        if (self.current == ROLE_CLICK and relaxed and not self.fired and not self.paused and not self.dragging
+        if (self.current == ROLE_SMILE and relaxed and not self.fired and not self.paused and not self.dragging
                 and held >= CLICK_HOLD_MS and end_ms - self.last_click_ms >= CLICK_COOLDOWN_MS):
             self.last_click_ms = end_ms
-            actions.append('click')
+            actions.append(SMILE_ACTION)
         return actions
 
     def _stop_modes(self):
@@ -265,8 +265,8 @@ class GestureActions:
         return self._stop_modes()
 
     def hold_state(self, now_ms):
-        """(what, fraction 0-1) for the ring, or None. what: click / drop / right / scroll / pause.
-        For 'click' the fraction runs to the drag threshold; the click point is CLICK_HOLD_MS / DRAG_HOLD_MS."""
+        """(what, fraction 0-1) for the ring, or None. what: smile / drop / left / right / scroll / pause.
+        For 'smile' the fraction runs to the drag threshold; letting go clicks past CLICK_HOLD_MS / DRAG_HOLD_MS."""
         if self.scrolling:
             return ('scroll', 1.0)
         if self.current is None or self.fired:
@@ -278,12 +278,14 @@ class GestureActions:
             return ('pause', min(1.0, held / PAUSE_HOLD_MS))
         if self.paused:
             return None
-        if self.current == ROLE_CLICK:
+        if self.current == ROLE_SMILE:
             if self.dragging:
                 return ('drop', min(1.0, held / CLICK_HOLD_MS))
-            return ('click', min(1.0, held / DRAG_HOLD_MS))
+            return ('smile', min(1.0, held / DRAG_HOLD_MS))
+        if self.current == ROLE_CLICK:
+            return ('left', min(1.0, held / WINK_HOLD_MS))
         if self.current == ROLE_RIGHT:
-            return ('right', min(1.0, held / RIGHT_HOLD_MS))
+            return ('right', min(1.0, held / WINK_HOLD_MS))
         if self.current == ROLE_SCROLL:
             return ('scroll', min(1.0, held / SCROLL_HOLD_MS))
         return None
@@ -455,6 +457,24 @@ def dot_targets(count=POINTER_DOTS):
     return [(x, y) for y in (lo, mid, hi) for x in (lo, mid, hi)]
 
 
+def refine_face(label, probability, gesture):
+    """The hub's prediction, checked against two unambiguous face scores (the way Google's
+    Project Gameface triggers actions): which eye is closed for a wink, and how far the jaw is open.
+    gesture: the 12 face scores x1000 (BLENDSHAPE_NAMES: 9 jawOpen, 10/11 eyeBlinkLeft/Right)."""
+    if gesture is None:
+        return label, probability
+    left, right = (gesture[11], gesture[10]) if WINK_SWAP else (gesture[10], gesture[11])
+    unsure = label is None or probability < MIN_PROBABILITY or label == NEUTRAL
+    if abs(left - right) >= WINK_GAP and max(left, right) >= WINK_CLOSED:
+        if unsure or label == WINK:
+            return (WINK_LEFT if left > right else WINK_RIGHT), max(probability, 900)
+    elif label == WINK:
+        return NEUTRAL, probability  # both eyes closed: a blink, never a click
+    if unsure and gesture[9] >= MOUTH_JAW:
+        return MOUTH, max(probability, 800)
+    return label, probability
+
+
 # ======================================================================================
 # Tracker: one frame in, cursor out
 # ======================================================================================
@@ -513,6 +533,7 @@ class Tracker:
             return
         relative = self.pointer_model == 'relative'
         point, label, probability = self._ask_hub(pointer, gesture)
+        label, probability = refine_face(label, probability, gesture)
         self.gesture = (label, probability) if label is not None else None
 
         if point is not None and not relative:
@@ -529,7 +550,7 @@ class Tracker:
             still = hold is not None or self.actions.scrolling or self.actions.paused
             self._relative(track, now_ms, apply=not still)
             point = self.cursor
-        if hold is not None and hold[0] in ('click', 'drop', 'right', 'pause', 'scroll') and self.frozen is None \
+        if hold is not None and hold[0] in ('smile', 'drop', 'left', 'right', 'pause', 'scroll') and self.frozen is None \
                 and self.cursor is not None:
             self.frozen = self._position_before(now_ms - FREEZE_BACK_MS)
         if self.actions.scrolling and not any(a == 'scroll_start' for a in actions):
@@ -660,7 +681,10 @@ class Tracker:
         if abs(change) <= SCROLL_DEADZONE:
             return
         steps = min(SCROLL_MAX_STEPS, max(1, int(round((abs(change) - SCROLL_DEADZONE) * SCROLL_GAIN))))
-        self.mouse.scroll(0, steps if change < 0 else -steps)  # head up: scroll up
+        up = change < 0  # looking up makes the pitch number smaller
+        if SCROLL_INVERT:
+            up = not up
+        self.mouse.scroll(0, steps if up else -steps)
 
     def _move(self, where):
         self.mouse.position = where
@@ -693,7 +717,7 @@ class Tracker:
 
     def _do(self, action, now_ms):
         where = self.frozen or self.cursor
-        if action in ('click', 'right_click', 'drag_start', 'drag_end'):
+        if action in ('click', 'double_click', 'right_click', 'drag_start', 'drag_end'):
             if where is None or self.status.startswith(('not calibrated', 'hub error', 'starting')):
                 if action != 'drag_end':
                     return  # never click somewhere the pointer model didn't put the cursor
@@ -702,6 +726,8 @@ class Tracker:
             button = 'right' if action == 'right_click' else 'left'
             if action in ('click', 'right_click'):
                 self.mouse.click(button)
+            elif action == 'double_click':
+                self.mouse.click(button, 2)
             elif action == 'drag_start':
                 self.mouse.press(button)
                 self.frozen = None  # the cursor follows the head while the button is down
