@@ -55,6 +55,6 @@ BLE_GAIN = 1.0             # report units per screen point; lower it if the curs
 # Calibration
 POINTER_DOTS = 9           # 9 (3x3), 5 (corners + center) or 3 (a diagonal)
 DOT_SETTLE_MS = 800        # time to turn the head to a new dot before recording
-DOT_RECORD_MS = 900
+DOT_RECORD_MS = 1200        # longer = more samples per dot, steadier pointing
 GESTURE_SETTLE_MS = 1200
 GESTURE_RECORD_MS = 2000

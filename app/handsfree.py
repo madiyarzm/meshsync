@@ -54,6 +54,13 @@ SIM_PROGRAM = os.path.join(REPO, '.pio', 'build', 'native', 'program')
 HUB_PROTOCOL = 2       # firmware/face_app.h FACE_PROTOCOL this app speaks
 CAMERA_WARMUP_S = 5.0  # a camera may give no frames for a moment after it opens
 MIN_STEP_SAMPLES = 8   # a calibration step with fewer frames (face not seen) is repeated
+ICON = os.path.join(HERE, 'icon.png')
+PREVIEW_SIZE = (240, 180)          # camera preview in the panel and on the calibration screen
+PREVIEW_EVERY_MS = 66              # ~15 preview images per second (they cost CPU)
+CHECK_DOTS = [(500, 500), (250, 250), (750, 250), (750, 750), (250, 750)]  # accuracy check, hub units
+CHECK_SETTLE_MS = 1000
+CHECK_MEASURE_MS = 700
+HOWTO_MS = 9000                    # the "how to use" screen after calibration
 RING_SIZE = 34
 RING_OFFSET = 22       # the ring sits below-right of the cursor, so it never covers what you click
 PAGE_PORT = 8000       # the web page (web/), served by this app
@@ -65,6 +72,13 @@ COLORS = {
     'calibrating': '#2f6fd6', 'starting': '#8a94a3',
 }
 HOLD_COLORS = {'click': '#2e9e5b', 'drop': '#e07b1a', 'right': '#8a4fd6', 'scroll': '#d0507a', 'pause': '#d99a1e'}
+HOWTO = [  # (role, how, what) for the cheat sheet; roles match core.GestureActions.hold_state()
+    ('click', 'Smile, hold, relax', 'left click'),
+    ('drag', 'Smile, hold 1 s', 'grab; next smile drops'),
+    ('right', 'Wink, hold', 'right click'),
+    ('scroll', 'Mouth open + tilt head', 'scroll'),
+    ('pause', 'Eyebrows up, hold 1 s', 'pause / resume'),
+]
 FACE_TEXTS = ['Neutral face, look at the screen', 'Raise your eyebrows', 'Smile', 'Wink one eye (keep it closed)',
               'Open your mouth']
 
@@ -388,16 +402,15 @@ class Worker:
         self.timing = []                # per frame: camera wait, MediaPipe, hub, total (ms)
         self.log_rows = [] if args.log else None
         self.raft = None
+        self.preview = None             # latest camera image for the UI: (base64 PNG, face found)
+        self.preview_at = 0
+        self.requests = []              # from the panel's buttons: 'pause', 'recalibrate'
+        self.accuracy = None            # result of the last accuracy check
 
     def run(self):
         try:
             self._open()
-            while self.calibrate and not self.stop.is_set():
-                what = self.calibrate.pop(0)
-                if what == 'pointer':
-                    self._calibrate_pointer()
-                else:
-                    self._calibrate_gestures()
+            self._run_calibration()
             self._track()
         except Exception as error:  # shown by the UI thread, which then quits
             self.error = error
@@ -405,6 +418,18 @@ class Worker:
             self.stop.set()
             if getattr(self, 'camera', None) is not None:
                 self.camera.release()
+
+    def _run_calibration(self):
+        did = bool(self.calibrate)
+        while self.calibrate and not self.stop.is_set():
+            what = self.calibrate.pop(0)
+            if what == 'pointer':
+                self._calibrate_pointer()
+                self._check_accuracy()
+            else:
+                self._calibrate_gestures()
+        if did and not self.stop.is_set():
+            self._show_howto()
 
     def _open(self):
         import cv2
@@ -465,7 +490,30 @@ class Worker:
             gesture = core.blend_features(scores) if pointer is not None else None
         timing = {'camera_wait_ms': (read - before) * 1000, 'mediapipe_ms': (time.perf_counter() - read) * 1000,
                   'read_done': read}
+        if taken - self.preview_at >= PREVIEW_EVERY_MS:
+            self.preview_at = taken
+            self._make_preview(image, result.face_landmarks[face] if face >= 0 else None, pointer is not None)
         return pointer, gesture, taken, timing
+
+    def _make_preview(self, image, points, found):
+        """A small mirrored image (like a mirror, so moving left moves left) with the nose marked:
+        the cursor follows where the nose points."""
+        cv2 = self.cv2
+        small = cv2.flip(cv2.resize(image, PREVIEW_SIZE, interpolation=cv2.INTER_AREA), 1)
+        w, h = PREVIEW_SIZE
+        if points is not None:
+            at = lambda i: (int((1 - points[i].x) * w), int(points[i].y * h))  # noqa: E731 (mirrored)
+            for i in range(0, 468, 6):
+                cv2.circle(small, at(i), 1, (200, 200, 200), -1)
+            for i in (core.RIGHT_IRIS, core.LEFT_IRIS):
+                cv2.circle(small, at(i), 3, (90, 200, 60), -1, cv2.LINE_AA)
+            cv2.circle(small, at(core.NOSE_TIP), 6, (234, 91, 47), -1, cv2.LINE_AA)
+            cv2.circle(small, at(core.NOSE_TIP), 6, (255, 255, 255), 1, cv2.LINE_AA)
+        else:
+            cv2.putText(small, 'No face', (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (60, 60, 230), 2, cv2.LINE_AA)
+        ok, png = cv2.imencode('.png', small, [cv2.IMWRITE_PNG_COMPRESSION, 1])  # fast over small
+        if ok:
+            self.preview = (base64.b64encode(png.tobytes()).decode('ascii'), found)
 
     # --- calibration -----------------------------------------------------------------
 
@@ -501,7 +549,8 @@ class Worker:
 
     def _calibrate_pointer(self):
         session = self.hub.request('SESSION gaze')[0]
-        steps = [({'kind': 'dot', 'target': target, 'text': 'Point your nose at the dot'}, target,
+        steps = [({'kind': 'dot', 'target': target, 'text': 'Turn your head so your NOSE points at the dot',
+                   'sub': 'Look at the dot too. Hold still while it is green.'}, target,
                   core.DOT_SETTLE_MS, core.DOT_RECORD_MS) for target in core.dot_targets(self.dots)]
         added = self._record(session, steps,
                              lambda s, t, p, g: f'ADD {s} {t[0]} {t[1]} ' + ' '.join(map(str, p)))
@@ -518,6 +567,71 @@ class Worker:
         added = self._record(session, steps,
                              lambda s, label, p, g: f'ADD {s} {label} ' + ' '.join(map(str, g)))
         print(f'gesture calibration: {added} samples')
+
+    def _check_accuracy(self):
+        """Five new dots: how far is the pointer from where you point? (ridge model, shown, not stored)"""
+        width, height = self.tracker.width, self.tracker.height
+        errors = []
+        for target in CHECK_DOTS:
+            start = now_ms()
+            guesses = []
+            while not self.stop.is_set():
+                pointer, gesture, taken, _ = self.next_frame()
+                elapsed = taken - start
+                if elapsed >= CHECK_SETTLE_MS + CHECK_MEASURE_MS:
+                    break
+                guess = None
+                if pointer is not None:
+                    try:
+                        reply = self.hub.request('PREDICT gaze ' + ' '.join(map(str, pointer)))
+                        guess = (min(max(int(reply[1]), 0), 1000), min(max(int(reply[2]), 0), 1000))
+                    except core.HubError:
+                        pass
+                if guess is not None and elapsed >= CHECK_SETTLE_MS:
+                    guesses.append(guess)
+                self.ui = {'mode': 'calibrating', 'kind': 'check', 'target': target, 'guess': guess,
+                           'text': 'Accuracy check: point your nose at the dot',
+                           'sub': 'The cross shows where the cursor would be. Nothing is saved.',
+                           'recording': elapsed >= CHECK_SETTLE_MS, 'face': pointer is not None,
+                           'progress': min(1.0, elapsed / (CHECK_SETTLE_MS + CHECK_MEASURE_MS)), 'status': 'calibrating'}
+            if guesses:
+                gx = sum(g[0] for g in guesses) / len(guesses) / 1000 * width
+                gy = sum(g[1] for g in guesses) / len(guesses) / 1000 * height
+                errors.append(math.hypot(gx - target[0] / 1000 * width, gy - target[1] / 1000 * height))
+        if errors:
+            typical = sorted(errors)[len(errors) // 2]
+            self.accuracy = (typical, max(errors))
+            percent = typical / width * 100
+            verdict = ('good: big buttons and links are easy' if percent < 4 else
+                       'OK: use fine mode (hold still) for small targets' if percent < 8 else
+                       'rough: recalibrate sitting the way you will use it, turning your head more')
+            print(f'accuracy check: typical error {typical:.0f} px ({percent:.1f}% of the screen width), '
+                  f'worst {max(errors):.0f} px - {verdict}')
+            self._hold_screen({'kind': 'result', 'text': f'Typical error: {typical:.0f} px ({percent:.1f}% of the screen)',
+                               'sub': verdict}, 3500)
+
+    def _show_howto(self):
+        self._hold_screen({'kind': 'howto', 'text': 'How to use it'}, HOWTO_MS)
+
+    def _hold_screen(self, ui, duration_ms):
+        start = now_ms()
+        while not self.stop.is_set() and now_ms() - start < duration_ms:
+            pointer, _, _, _ = self.next_frame()
+            self.ui = dict(ui, mode='calibrating', face=pointer is not None, status='calibrating',
+                           left=(duration_ms - (now_ms() - start)) / 1000)
+
+    def _handle_requests(self):
+        while self.requests:
+            request = self.requests.pop(0)
+            if request == 'pause':
+                actions = self.tracker.actions
+                actions.paused = not actions.paused
+                for action in (actions.release_all() if actions.paused else []):
+                    self.tracker._do(action, now_ms())
+                print('paused' if actions.paused else 'resumed', '(button)')
+            elif request == 'recalibrate':
+                self.calibrate = ['pointer']
+                self._run_calibration()
 
     # --- tracking ----------------------------------------------------------------------
 
@@ -545,6 +659,7 @@ class Worker:
         while not self.stop.is_set():
             if not self.hub.connected:
                 raise RuntimeError('The hub disconnected (USB cable, or the board restarted).')
+            self._handle_requests()
             pointer, gesture, taken, timing = self.next_frame()
             tracker = self.tracker
             tracker.frame(pointer, gesture, taken)
@@ -557,7 +672,8 @@ class Worker:
             if self.log_rows is not None:
                 self.log_rows.append(row)
             t = now_ms()
-            self.ui = {'mode': 'tracking', 'status': tracker.status, 'hold': tracker.actions.hold_state(t)}
+            self.ui = {'mode': 'tracking', 'status': tracker.status, 'hold': tracker.actions.hold_state(t),
+                       'gesture': tracker.gesture, 'dragging': tracker.actions.dragging}
             self._forward_events()
             if self.dashboard is not None and t - last_feed >= 200:
                 last_feed = t
@@ -578,13 +694,16 @@ class Worker:
 # ======================================================================================
 
 class Ui:
+    """The ring next to the cursor, the calibration screen, and a small control panel."""
+
     def __init__(self, worker, mouse, root):
         import tkinter as tk
         self.tk = tk
         self.worker = worker
         self.mouse = mouse
         self.root = root
-        root.title('meshsync mouse')
+        self.images = {}  # PhotoImages must stay referenced while shown
+        root.title('meshsync')
         root.overrideredirect(True)
         root.attributes('-topmost', True)
         background = 'white'
@@ -599,16 +718,99 @@ class Ui:
         self.ring.pack()
         root.geometry(f'{RING_SIZE}x{RING_SIZE}+0+0')
 
+        width, height = root.winfo_screenwidth(), root.winfo_screenheight()
+        self.size = (width, height)
         self.calibration = tk.Toplevel(root)
         self.calibration.withdraw()
         self.calibration.overrideredirect(True)
         self.calibration.attributes('-topmost', True)
-        width, height = root.winfo_screenwidth(), root.winfo_screenheight()
         self.calibration.geometry(f'{width}x{height}+0+0')
         self.screen = tk.Canvas(self.calibration, width=width, height=height, bg='#f4f6f8', highlightthickness=0)
         self.screen.pack()
-        self.size = (width, height)
+        self._build_panel()
         root.after(30, self.update)
+
+    # --- control panel -----------------------------------------------------------------
+
+    def _build_panel(self):
+        tk = self.tk
+        panel = self.panel = tk.Toplevel(self.root)
+        panel.title('meshsync')
+        panel.attributes('-topmost', True)
+        panel.configure(bg='#f4f6f8')
+        panel.resizable(False, False)
+        panel.protocol('WM_DELETE_WINDOW', self.worker.stop.set)  # closing the panel quits
+        panel.geometry(f'+{self.size[0] - PREVIEW_SIZE[0] - 40}+40')
+        self.preview_label = tk.Label(panel, bg='#15222c', width=PREVIEW_SIZE[0], height=PREVIEW_SIZE[1])
+        self.preview_label.pack(padx=10, pady=(10, 6))
+        self.status_label = tk.Label(panel, text='Starting', font=('Helvetica', 15, 'bold'), bg='#f4f6f8',
+                                     fg='#15222c', wraplength=PREVIEW_SIZE[0], justify='left', anchor='w')
+        self.status_label.pack(fill='x', padx=10)
+        self.face_label = tk.Label(panel, text='', font=('Helvetica', 12), bg='#f4f6f8', fg='#5d6c78', anchor='w')
+        self.face_label.pack(fill='x', padx=10)
+        self.sheet = tk.Canvas(panel, width=PREVIEW_SIZE[0], height=len(HOWTO) * 34 + 4, bg='#f4f6f8',
+                               highlightthickness=0)
+        self.sheet.pack(padx=10, pady=6)
+        row = tk.Frame(panel, bg='#f4f6f8')
+        row.pack(fill='x', padx=10, pady=(0, 10))
+        tk.Button(row, text='Pause', command=lambda: self.worker.requests.append('pause')).pack(side='left')
+        tk.Button(row, text='Recalibrate', command=lambda: self.worker.requests.append('recalibrate')).pack(side='left')
+        tk.Button(row, text='Quit', command=self.worker.stop.set).pack(side='right')
+
+    def _status_text(self, status):
+        return {
+            'tracking': ('Following your nose', '#2f6fd6'),
+            'fine': ('Fine mode: slow, for small targets', '#2f6fd6'),
+            'dragging': ('Dragging: smile again to drop', '#e07b1a'),
+            'scrolling': ('Scrolling: tilt your head', '#d0507a'),
+            'paused': ('Paused: eyebrows up 1 s to resume', '#8a94a3'),
+            'no face': ('No face: look at the camera', '#d64545'),
+            'not calibrated': ('Not calibrated: press Recalibrate', '#d64545'),
+            'hands on mouse': ('You are using the mouse', '#8a94a3'),
+            'starting': ('Starting', '#8a94a3'),
+        }.get(status, (status, '#d64545'))
+
+    def draw_panel(self, ui):
+        self._show_preview(self.preview_label, 'panel')
+        text, color = self._status_text(ui.get('status', 'starting'))
+        self.status_label.configure(text=text, fg=color)
+        gesture = ui.get('gesture')
+        self.face_label.configure(text=f'Face: {core.GESTURES[gesture[0]]} {gesture[1] // 10}%' if gesture else 'Face: -')
+        hold = ui.get('hold')
+        c = self.sheet
+        c.delete('all')
+        for i, (role, how, what) in enumerate(HOWTO):
+            y = 4 + i * 34
+            active = None
+            if hold is not None:
+                kind, fraction = hold
+                if kind == role or (role == 'drag' and kind == 'click' and fraction * core.DRAG_HOLD_MS >= core.CLICK_HOLD_MS):
+                    active = fraction
+                if role == 'click' and kind == 'drop':
+                    active = fraction
+            if role == 'drag' and ui.get('dragging'):
+                active = 1.0
+            color = HOLD_COLORS.get(role if role != 'drag' else 'drop', '#2f6fd6')
+            c.create_rectangle(0, y, PREVIEW_SIZE[0], y + 30, fill='#ffffff', outline='#dde2e8')
+            if active is not None:
+                c.create_rectangle(0, y, PREVIEW_SIZE[0] * min(1.0, active), y + 30, fill=color, outline='')
+            c.create_text(8, y + 9, text=how, anchor='w', font=('Helvetica', 11, 'bold'), fill='#15222c')
+            c.create_text(8, y + 22, text=what, anchor='w', font=('Helvetica', 10), fill='#5d6c78')
+
+    def _show_preview(self, widget_or_canvas, key, canvas_at=None):
+        preview = self.worker.preview
+        if preview is None:
+            return
+        data, _ = preview
+        if self.images.get(key + '_data') is data:
+            return
+        image = self.tk.PhotoImage(data=data)
+        self.images[key] = image
+        self.images[key + '_data'] = data
+        if canvas_at is None:
+            widget_or_canvas.configure(image=image, width=PREVIEW_SIZE[0], height=PREVIEW_SIZE[1])
+
+    # --- main loop ---------------------------------------------------------------------
 
     def update(self):
         if self.worker.stop.is_set():
@@ -616,10 +818,14 @@ class Ui:
             return
         ui = self.worker.ui
         if ui.get('mode') == 'calibrating':
+            self.panel.withdraw()  # it would cover dots in the corner
             self.draw_calibration(ui)
         else:
             self.calibration.withdraw()
+            if self.panel.state() == 'withdrawn':
+                self.panel.deiconify()
             self.draw_ring(ui)
+            self.draw_panel(ui)
         self.root.after(30, self.update)
 
     def draw_ring(self, ui):
@@ -649,32 +855,103 @@ class Ui:
         x, y = self.mouse.position
         self.root.geometry(f'+{int(x) + RING_OFFSET}+{int(y) + RING_OFFSET}')
 
+    # --- calibration screen ------------------------------------------------------------
+
     def draw_calibration(self, ui):
         self.calibration.deiconify()
         c = self.screen
         width, height = self.size
         c.delete('all')
-        text = ui.get('text', '')
+        kind = ui.get('kind')
+        if kind == 'howto':
+            self._draw_howto(ui)
+            return
+        title_y = height * 0.18 if kind in ('face', 'result') else 60
+        c.create_text(width / 2, title_y, text=ui.get('text', ''), font=('Helvetica', 28, 'bold'), fill='#1d2733')
+        sub = ui.get('sub', '')
         if not ui.get('face'):
-            text += '   (no face seen: look at the camera)'
-        c.create_text(width / 2, height * 0.30 if ui.get('kind') == 'face' else 60, text=text,
-                      font=('Helvetica', 28), fill='#1d2733')
+            sub = 'No face seen: look at the camera'
+        if sub:
+            c.create_text(width / 2, title_y + 40, text=sub, font=('Helvetica', 18),
+                          fill='#d64545' if not ui.get('face') else '#5b6675')
         progress = max(0.0, min(1.0, ui.get('progress', 0)))
-        if ui.get('kind') == 'dot':
+        # Camera preview: big for faces, small and out of the way for dots.
+        self._show_preview(None, 'calibration', canvas_at=True)
+        image = self.images.get('calibration')
+        if image is not None:
+            if kind in ('face', 'result'):
+                big = image.zoom(2, 2)
+                self.images['calibration_big'] = big
+                c.create_image(width / 2, height * 0.55, image=big)
+            else:
+                c.create_image(width * 0.3, height * 0.72, image=image)
+                c.create_text(width * 0.3, height * 0.72 + PREVIEW_SIZE[1] / 2 + 14,
+                              text='blue dot = your nose: the cursor follows it', font=('Helvetica', 13),
+                              fill='#5b6675')
+        if kind in ('dot', 'check'):
             x = ui['target'][0] / 1000 * (width - 1)
             y = ui['target'][1] / 1000 * (height - 1)
             radius = 18 if ui.get('recording') else 18 + 30 * (1 - progress)  # shrinks onto the spot
             color = '#2e9e5b' if ui.get('recording') else '#2f6fd6'
             c.create_oval(x - radius, y - radius, x + radius, y + radius, outline=color, width=3)
             c.create_oval(x - 5, y - 5, x + 5, y + 5, fill=color, outline='')
-        else:
-            label = 'Recording' if ui.get('recording') else 'Get ready'
-            c.create_text(width / 2, height * 0.30 + 60, text=label, font=('Helvetica', 20), fill='#5b6675')
-        bar = 360
-        c.create_rectangle(width / 2 - bar / 2, height - 80, width / 2 + bar / 2, height - 72, outline='', fill='#dde2e8')
-        if ui.get('recording'):
+            guess = ui.get('guess')
+            if kind == 'check' and guess is not None:
+                gx, gy = guess[0] / 1000 * (width - 1), guess[1] / 1000 * (height - 1)
+                c.create_line(gx - 14, gy, gx + 14, gy, fill='#d0507a', width=3)
+                c.create_line(gx, gy - 14, gx, gy + 14, fill='#d0507a', width=3)
+        elif kind == 'face':
+            label = 'Recording: hold it' if ui.get('recording') else 'Get ready'
+            c.create_text(width / 2, height * 0.18 + 80, text=label, font=('Helvetica', 20, 'bold'),
+                          fill='#2e9e5b' if ui.get('recording') else '#5b6675')
+        if kind != 'result':
+            bar = 360
+            c.create_rectangle(width / 2 - bar / 2, height - 80, width / 2 + bar / 2, height - 72, outline='',
+                               fill='#dde2e8')
             c.create_rectangle(width / 2 - bar / 2, height - 80, width / 2 - bar / 2 + bar * progress, height - 72,
-                               outline='', fill='#2e9e5b')
+                               outline='', fill='#2e9e5b' if ui.get('recording') else '#2f6fd6')
+
+    def _draw_howto(self, ui):
+        c = self.screen
+        width, height = self.size
+        c.create_text(width / 2, height * 0.14, text='How to use it', font=('Helvetica', 34, 'bold'), fill='#1d2733')
+        c.create_text(width / 2, height * 0.14 + 46, text='Turn your head to move the cursor. Faces do the clicking:',
+                      font=('Helvetica', 18), fill='#5b6675')
+        top = height * 0.14 + 100
+        for i, (role, how, what) in enumerate(HOWTO):
+            y = top + i * 64
+            color = HOLD_COLORS.get(role if role != 'drag' else 'drop', '#2f6fd6')
+            c.create_rectangle(width / 2 - 330, y, width / 2 + 330, y + 52, fill='#ffffff', outline='#dde2e8')
+            c.create_rectangle(width / 2 - 330, y, width / 2 - 322, y + 52, fill=color, outline='')
+            c.create_text(width / 2 - 300, y + 26, text=how, anchor='w', font=('Helvetica', 20, 'bold'), fill='#15222c')
+            c.create_text(width / 2 + 300, y + 26, text=what, anchor='e', font=('Helvetica', 18), fill='#5d6c78')
+        y = top + len(HOWTO) * 64 + 20
+        c.create_text(width / 2, y, text='The ring next to the cursor fills up before anything happens. '
+                      'Hold still for fine mode on small targets.', font=('Helvetica', 16), fill='#5b6675')
+        c.create_text(width / 2, y + 30, text='The meshsync panel (top right) shows your camera, the face it sees, '
+                      'and Pause / Recalibrate.', font=('Helvetica', 16), fill='#5b6675')
+        c.create_text(width / 2, height - 70, text=f'Starting in {max(0, int(ui.get("left", 0)) + 1)} s',
+                      font=('Helvetica', 18, 'bold'), fill='#2f6fd6')
+
+
+def set_app_identity(root=None):
+    """macOS: call once before Tk starts (name in the menu bar) and once after (Dock icon)."""
+    if sys.platform != 'darwin':
+        if root is not None and os.path.exists(ICON):
+            import tkinter as tk
+            root._icon = tk.PhotoImage(file=ICON)
+            root.iconphoto(True, root._icon)
+        return
+    try:
+        if root is None:
+            from Foundation import NSBundle
+            info = NSBundle.mainBundle().infoDictionary()
+            info['CFBundleName'] = 'meshsync'
+        elif os.path.exists(ICON):
+            from AppKit import NSApplication, NSImage
+            NSApplication.sharedApplication().setApplicationIconImage_(NSImage.alloc().initWithContentsOfFile_(ICON))
+    except Exception:
+        pass  # only cosmetic
 
 
 # ======================================================================================
@@ -788,7 +1065,9 @@ def main():
         parser.error('give --port or --sim, and --user or --new-user')
 
     import tkinter as tk
-    root = tk.Tk()
+    set_app_identity()
+    root = tk.Tk(className='meshsync')
+    set_app_identity(root)
     screen = (root.winfo_screenwidth(), root.winfo_screenheight())
 
     hub, user = connect(args)
