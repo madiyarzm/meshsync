@@ -1,109 +1,99 @@
 # meshsync
 
-**Offline, private, shared calibration on a mesh of ESP32 boards.**
+A hands-free mouse you control with your face, whose calibration lives on a mesh of ESP32 boards.
+Turn your head to move the cursor; wink, smile or open your mouth to click, drag and scroll, in any
+app. The boards share what they learn over a direct radio link (ESP-NOW): no server, no internet,
+and no video ever leaves the laptop.
 
-Gesture calibration is stored on small ESP32 boards and shared between them over a direct radio
-link (ESP-NOW), with no internet access and no central server. Calibrate at one board and any
-board recognizes you. A new user starts from everyone else's calibration. Deleting a user removes
-their data from every board, including boards that were offline at the time.
-
-
-https://github.com/user-attachments/assets/9da8b5ee-485f-42ba-9a1e-0822ac07727a
-
-> **Status: first iteration (v0.1).** It works end to end on real boards. Several parts are not
-> measured or built yet; see [Limits](#limits) and [Next](#next).
+[![Demo video: controlling Spotify by face, and the dashboard during a split](media/demo_poster.jpg)](media/meshsync_demo.mp4)
 
 ## How it works
 
-- **On the laptop:** MediaPipe finds the face in each webcam frame and measures 12 features
-  (eyebrow height, mouth width, …). Only those numbers, 55–70 bytes per frame, go to the board
-  over USB. The video never leaves the laptop.
-- **On the board:** calibration is stored as running totals per user and gesture (sample count,
-  sum, sum of squares). The board builds the model from those totals and classifies each frame.
-- **Between boards:** every second each board broadcasts a fingerprint of its state. When two
-  fingerprints differ, the boards exchange only what's missing, and boards in the middle relay it.
-- **Exact merging:** because the totals simply add up, combining boards gives exactly the model
-  you'd get from all the data in one place. Merge order, lost packets and repeats don't change it
-  (the state is a CRDT: per-slot versions, tombstones, and a per-user deletion counter).
-- **Deletion:** "delete my data" raises the user's deletion counter. Any board that sees the higher
-  counter erases that user's data, including data it recorded while it was offline.
+- **Laptop:** MediaPipe turns each webcam frame into 24 numbers (12 for gestures, 12 for head
+  pose). The cursor follows head movement; only the numbers go to the ESP32 on USB.
+- **Hub (ESP32):** recognizes your gesture from calibration totals and answers in about 18 ms.
+- **Gesture calibration is a CRDT.** It is stored as running totals (count, sum, sum of squares)
+  that add up in any order, so boards merge by gossip and every board ends up with exactly the
+  model you'd get from all the data in one place. It keeps working when the mesh is split.
+- **The shared pointer network uses Raft.** A small network is trained by federated averaging:
+  each board trains on its own samples (they never leave it), the Raft leader averages the weights,
+  and a version counts only once a majority stores it. A split minority can't make new versions.
+- **Deletion:** "Delete my data" raises a per-user counter that reaches every board, including
+  boards that were offline. Totals subtract the person exactly; the network is retrained without them.
+- **Faulty radio handled end to end:** CRC32 on every slot, page and Raft packet, retries for
+  missing pieces, idempotent merges, and atomic writes to flash.
 
-The webcam is a stand-in signal. The part this project is about is underneath: decoder
-calibration that is shared, merged exactly, synced offline, and deletable.
-
-## Measured so far
-
-| What | Result |
+| Face | Action |
 |---|---|
-| Sync between two real boards (calibration saved → other board has it) | 1.3 s |
-| Page → board → page round trip (300 predictions) | 18 ms typical, 41 ms worst |
-| One prediction on the ESP32 (BENCH) | 0.17 ms gesture model |
-| Simulator: 500 random runs, 20% packet loss, partitions, deletions | 500/500 converged, no deleted data came back, nothing deleted by mistake |
-| Relay along a line of 6 boards (simulator) | ~1.7 s per hop for a calibration, ~0.9 s for a deletion |
-| Digits prototype: merged model vs centralized | identical (90.7% / 90.4%), C++ bit-identical to Python on 450/450 |
-| Tests | 29 C++ tests (core, golden, page protocol) |
+| Wink left eye, hold | left click |
+| Wink right eye, hold | right click |
+| Smile, hold, relax | double click (hold longer: drag, next smile drops) |
+| Mouth open + tilt head | scroll |
+| Eyebrows up, hold 1 s | pause / resume |
 
-## Try it without hardware
+## Run it
 
-Everything except the radio runs on a laptop. Requires Chrome or Edge (Web Serial, WebGL).
+Requires macOS (Windows/Linux where pynput works), Python 3.12, [uv](https://docs.astral.sh/uv/)
+and [PlatformIO](https://platformio.org).
 
 ```
-python3 -m http.server 8000 -d web    # then open http://localhost:8000
+uv venv app/.venv --python 3.12 --python-preference only-managed
+uv pip install --python app/.venv -r app/requirements.txt
+pio run -e native                                    # builds the simulator
+
+app/.venv/bin/python app/handsfree.py --sim --new-user --calibrate      # three simulated boards
+app/.venv/bin/python app/handsfree.py --port /dev/cu.usbserial-0001 --new-user --calibrate
 ```
 
-Press **Simulate**: three simulated boards run in the page, compiled from the same C++ that runs on
-the ESP32. **How it works** in the page walks through the design. A visual playground of the sync
-protocol is at http://localhost:8000/playground/.
+Open **http://localhost:8000** for the dashboard: every board's data and model version, who is
+leader, an event log, settings, and (with simulated boards) a switch to cut a board off.
+macOS asks for **Camera** and **Accessibility** permission for the terminal app (without
+Accessibility, the cursor moves but clicks are dropped). Settings are in `app/settings.py`.
 
-## Run on real boards
-
-Hardware: two or more ESP32 dev boards (tested on ESP32-D0WD-V3 with a CP2102 USB chip).
-
-1. Arduino IDE with the Espressif "esp32" package 3.x. Open `firmware/firmware.ino`.
-2. In `firmware/config.h`, set `BOARD_LETTER` ('A', 'B', …) for each board. `APP_MODE` is
-   `APP_FACE` (this demo) or `APP_DIGITS` (an earlier digit-drawing demo).
-3. Board "ESP32 Dev Module", Upload. Power the other boards from any USB charger.
-4. Serve `web/` as above, press **Connect**, and pick the board's USB port.
-
-Or with PlatformIO: `pio run -e esp32dev -t upload`.
+**Boards:** ESP32 dev boards (tested: ESP32-D0WD-V3, CP2102). Set `BOARD_LETTER` in
+`firmware/config.h` for each, then flash with the Arduino IDE (esp32 core 3.x) or
+`pio run -e esp32dev -t upload`. Members of the Raft group are set by `RAFT_MEMBERS` (A, B, C).
 
 ## Tests and simulator
 
 ```
-pio test -e native                      # unit, golden and protocol tests
-pio run -e native                       # build the simulator
-.pio/build/native/program --seeds 500   # convergence + deletion checks over 500 random runs
-.pio/build/native/program --hops 50     # relay timing along a chain of boards
+pio test -e native                        # 37 C++ tests
+app/.venv/bin/python app/test_core.py     # 31 app tests (run pio run -e native first)
+.pio/build/native/program --seeds 500     # gossip/CRDT: partitions, deletions, 20% loss
+.pio/build/native/program --raft 200      # Raft + FedAvg: splits, reboots, deletion
+app/.venv/bin/python app/fitts.py --label trackpad   # ISO 9241-9 pointing test
 ```
+
+## Measured
+
+| What | Result |
+|---|---|
+| Calibration sync between two real boards | 1.3 s |
+| Laptop → board → laptop round trip | 18 ms typical, 41 ms worst |
+| Simulator, CRDT: 500 runs with partitions and deletions | 500/500 converged, nothing resurrected or lost |
+| Simulator, Raft: 200 runs with a 3/2 split, a reboot and a deletion | 200/200 safe; minority stalled, majority kept training; retrain after deletion 5.7 s avg |
+| Pointer error, synthetic data (x1000 of screen) | ridge (CRDT) 39, central network 41, FedAvg network 87 |
+| Free RAM on the ESP32 with everything running | 101 KB |
 
 ## Repository
 
 ```
-firmware/               ESP32 sketch; face_app.* is the page <-> board protocol
-firmware/src/meshstate/ the library: mergeable slots, deletion, models, sync (C++17, no allocation)
-sim/                    mesh simulator with a faulty radio and partitions
-web/                    the page (MediaPipe files in web/vendor/, Apache-2.0)
-web/playground/         sync visualizer (library + simulator as WebAssembly)
-test/                   C++ tests, including a golden test against the Python prototype
-experiments/            Python prototype and first experiments
+app/                    desktop app: camera, gestures, cursor, dashboard server, Fitts test
+firmware/               ESP32 sketch; face_app.* is the laptop <-> board protocol
+firmware/src/meshstate/ library: CRDT slots, gossip sync, Raft + FedAvg (rounds.*), models
+sim/                    simulator with a faulty radio, partitions and reboots
+web/                    dashboard.html (desktop app), index.html (browser version), playground/
+test/                   C++ tests
 media/                  demo video
 ```
 
 ## Limits
 
-- Gesture accuracy across people, and how much shared calibration helps a new user, are not
-  measured yet. The demo shows it working, not how well.
-- Up to 64 calibration slots across the whole mesh (about 30 users). Above that, boards refuse new
-  data safely but can't all hold everything.
-- Deletions aren't authenticated: any board can issue one. Fine for a demo, not for real use.
-- Tested with two physical boards; larger meshes only in the simulator.
-- Eye-gaze control is planned, not built.
-
-## Next
-
-- Measure accuracy with and without shared calibration, across several people and laptops.
-- Head-pointer cursor and click gestures.
-- Timing of the two-core design while syncing.
+- Deletions aren't authenticated: any board can delete anyone.
+- Raft assumes every member hears every other member directly (one radio hop).
+- About 30 people per mesh (64 calibration slots); tested on 3 real boards, larger meshes simulated.
+- No secure aggregation: the Raft leader sees each board's weight update.
+- Accuracy across many people and Fitts' law throughput aren't measured yet.
 
 ## License
 
